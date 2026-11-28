@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Hyper-PG Execution Plan (P-1)</title>
+<style>
+:root{--bg:#fafafa;--fg:#18181b;--mu:#52525b;--line:#dcdce0;--card:#ffffff;--acc:#2f5aa8;--code:#f1f1f4}
+@media (prefers-color-scheme: dark){:root{--bg:#121214;--fg:#f4f4f5;--mu:#a1a1aa;--line:#3f3f46;--card:#1c1c20;--acc:#8fb0f0;--code:#26262b}}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif}
+main{max-width:980px;margin:0 auto;padding:28px 20px 64px}
+h1{font-size:26px;margin:0 0 8px}
+h2{font-size:19px;margin:28px 0 8px;padding-top:10px;border-top:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--code);font-weight:600}
+code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.87em;background:var(--code);padding:1px 5px;border-radius:4px}
+</style>
+</head>
+<body>
+<main>
+<h1>Hyper-PG Execution Plan (P-1)</h1>
+<p>Implements the complete <a href="../design/hyper-pg.html">Hyper-PG Design Specification (Rev 2)</a> in 8 ordered tasks across 5 parallelizable waves using Gemini Desktop Workers (split edit-vs-test mode: workers edit and commit in isolated worktrees; main session runs dual <code>tsc</code>, HyperTS strict native compilation, unit tests, and Docker PostgreSQL 17 integration suites).</p>
+
+<h2>Global Constraints</h2>
+<ul>
+  <li>HyperTS <code>strict</code> mode only: zero <code>//! level: checked</code>, zero <code>any</code>, zero <code>as</code> casts, zero <code>enum</code>, zero <code>namespace</code>, zero <code>Proxy</code>, zero decorators under <code>cli.ts</code>, zero non-null assertions (<code>!</code>).</li>
+  <li>Dual typecheck green on every task: <code>tsconfig.json</code> (native) and <code>tsconfig.node.json</code> (Node 24+).</li>
+  <li>Zero module-level mutable state or heap constants in core; zero core imports from <code>@hyperts/threads</code>, <code>@hyperts/di</code>, or <code>@hyperts/schema</code>.</li>
+  <li>Character-by-character scanners for libpq URIs, PostgreSQL text arrays, bytea escapes, and quoted identifiers — no ad-hoc regexes.</li>
+  <li>3-arg <code>socket.write(chunk, undefined, cb)</code> and <code>socket.end(undefined, undefined, cb)</code>; non-generic error factories inside generic methods; pure-TS HMAC-SHA-256 and PBKDF2-SHA-256 on <code>#crypto</code> <code>createHash('sha256')</code>.</li>
+</ul>
+
+<h2>Wave Schedule &amp; Tasks</h2>
+<table>
+  <thead><tr><th>Wave</th><th>Step</th><th>Scope &amp; Owned Files</th><th>Spec Section</th><th>Done When</th></tr></thead>
+  <tbody>
+    <tr><td>Wave 1</td><td>T-1</td><td>Structured errors (<code>1000-6099</code>), shared diagnostic parser, identifier quoter, tagged config &amp; libpq multi-host URI scanner, PostgreSQL v3.0 wire encoder &amp; streaming O(n) decoder (<code>src/errors.ts</code>, <code>src/ident.ts</code>, <code>src/config.ts</code>, <code>src/wire/*.ts</code>, <code>test/unit/{config-errors,wire}.test.ts</code>)</td><td><code>#wire</code>, <code>#errors</code>, <code>#package-layout</code></td><td>Dual <code>tsc</code>, unit &amp; 1-byte split fuzz tests, and HyperTS strict <code>--check</code> pass.</td></tr>
+    <tr><td>Wave 2</td><td>T-2</td><td>ASN.1 DER X.509 signatureAlgorithm parser, RFC 4013 SASLprep, pure-TS HMAC/PBKDF2-SHA-256, SCRAM-SHA-256/-PLUS, MD5/cleartext auth, STARTTLS/PG17 ALPN negotiation (<code>src/auth/*.ts</code>, <code>test/unit/auth.test.ts</code>)</td><td><code>#auth-tls</code></td><td>Dual <code>tsc</code>, RFC 5802/7677/5929/4013 unit vectors, and HyperTS strict <code>--check</code> pass.</td></tr>
+    <tr><td>Wave 2</td><td>T-3</td><td>Instance-owned <code>TypeRegistry</code>, paired binary+text OID codecs (<code>numeric</code> ±Inf, <code>timestamptz</code> ±inf/micros, inverted <code>timetz</code>, <code>interval</code>, <code>bytea</code>, <code>uuid</code>, <code>inet</code>/<code>cidr</code>), character-scanner text array lexer, <code>pg</code> param builders (<code>src/types/*.ts</code>, <code>test/unit/types.test.ts</code>)</td><td><code>#types</code></td><td>Dual <code>tsc</code>, binary+text round-trip &amp; edge-case unit tests, and HyperTS strict <code>--check</code> pass.</td></tr>
+    <tr><td>Wave 3</td><td>T-4</td><td><code>PgClient</code>, TCP/Unix startup, FIFO command queue, safe 1-RTT text miss / binary hit LRU prepared cache, <code>RevalidateCachedQuery</code> retry, <code>simple()</code>, concurrent-read <code>pipeline()</code>, out-of-band <code>CancelRequest</code>, <code>registerTypes()</code> (<code>src/client/*.ts</code>, <code>test/unit/client-cache.test.ts</code>)</td><td><code>#query-engine</code></td><td>Dual <code>tsc</code>, unit tests, HyperTS strict <code>--check</code>, and live Docker PG 17 smoke pass.</td></tr>
+    <tr><td>Wave 4</td><td>T-5</td><td><code>PgTransaction</code> + savepoints + handle invalidation + <code>40001</code>/<code>40P01</code> retry, <code>PgCursor</code>, <code>PgCopy</code> (IN/OUT + backpressure/early break), <code>PgListener</code> (<code>src/features/*.ts</code>, <code>test/unit/features.test.ts</code>)</td><td><code>#tx-cancel</code>, <code>#cursors-copy</code>, <code>#listen</code></td><td>Dual <code>tsc</code>, unit tests, and HyperTS strict <code>--check</code> pass.</td></tr>
+    <tr><td>Wave 4</td><td>T-6</td><td><code>PgPool</code> (min/max/idle shrink/lifetime replenishment/release hygiene/PgBouncer unnamed mode), 6-mode libpq <code>targetSessionAttrs</code> multi-host HA, core <code>src/index.ts</code> (<code>src/pool/*.ts</code>, <code>src/index.ts</code>, <code>test/unit/pool-ha.test.ts</code>)</td><td><code>#pool</code></td><td>Dual <code>tsc</code>, pool/HA unit tests, and HyperTS strict <code>--check</code> pass with zero threads/di/schema imports.</td></tr>
+    <tr><td>Wave 5</td><td>T-7</td><td>Optional subpaths <code>src/realms.ts</code>, <code>src/di.ts</code>, <code>src/schema.ts</code>, <code>src/sql-driver.ts</code>, unit tests, <code>README.md</code>, <code>API.md</code> (usage examples + error catalog)</td><td><code>#hyperts-subpaths</code></td><td>Dual <code>tsc</code>, subpath unit tests, HyperTS strict <code>--check</code> on all subpaths, docs complete.</td></tr>
+    <tr><td>Wave 5</td><td>T-8</td><td>Docker PG 17 standalone + TLS/mTLS + PG17 ALPN, PgBouncer transaction pool, Primary/Standby HA integration suites, native strict smoke + 4-realm <code>serve()</code> binary test, native vs. Node benchmark (<code>test/docker/*</code>, <code>test/integration/*.test.ts</code>, <code>test/native/*.ts</code>, <code>bench/bench.ts</code>)</td><td><code>#testing</code></td><td>All Docker integration suites green on Node 24 and HyperTS native strict binary; 4-realm <code>serve()</code> green; benchmark recorded.</td></tr>
+  </tbody>
+</table>
+
+<h2>Final Gate</h2>
+<p>Single final-gate verification (dual <code>tsc</code>, full unit suite, Docker PG 17 + PgBouncer + Primary/Standby integration suites on Node &amp; HyperTS native strict binary, 4-realm <code>serve()</code> test, native vs. Node benchmark) + single final-gate <code>reviewer</code> (Neon Medium) + <code>fact-keeper</code> refresh before closing sprint and plan.</p>
+</main>
+</body>
+</html>
