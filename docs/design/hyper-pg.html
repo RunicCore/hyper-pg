@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Hyper-PG: Full-Scope Strict TypeScript PostgreSQL Client Specification</title>
+<style>
+:root{--bg:#fafafa;--fg:#18181b;--mu:#52525b;--line:#dcdce0;--card:#ffffff;--acc:#2f5aa8;--code:#f1f1f4;
+--s1:#a12020;--s1bg:#fde8e8;--s2:#8a5a10;--s2bg:#fdf4dc;--s3:#2f5aa8;--s3bg:#eef3fe;--s4:#14703a;--s4bg:#e3f6ea}
+@media (prefers-color-scheme: dark){:root{--bg:#121214;--fg:#f4f4f5;--mu:#a1a1aa;--line:#3f3f46;--card:#1c1c20;--acc:#8fb0f0;--code:#26262b;
+--s1:#ff9a9a;--s1bg:#3a1717;--s2:#f0c45a;--s2bg:#33280b;--s3:#8fb0f0;--s3bg:#14233f;--s4:#6ee79a;--s4bg:#12301f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:28px 20px 72px}
+h1{font-size:28px;line-height:1.2;margin:0 0 6px}
+h2{font-size:20px;margin:34px 0 8px;padding-top:10px;border-top:1px solid var(--line)}
+h3{font-size:16px;margin:18px 0 6px}
+p{margin:6px 0}
+ul,ol{padding-left:22px;margin:6px 0}
+li{margin:3px 0}
+code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:.87em;background:var(--code);padding:1px 5px;border-radius:4px}
+pre{background:var(--code);padding:12px 14px;border-radius:6px;overflow-x:auto;font:13px/1.45 ui-monospace,"SF Mono",Menlo,monospace}
+pre code{background:none;padding:0}
+.sub{color:var(--mu);margin:0 0 14px}
+.note{background:var(--card);border-left:4px solid var(--acc);padding:8px 12px;margin:12px 0;border-radius:0 6px 6px 0}
+.warn{background:var(--s2bg);border-left:4px solid var(--s2);padding:8px 12px;margin:12px 0;border-radius:0 6px 6px 0}
+.tag{display:inline-block;font-size:12px;font-weight:600;border-radius:999px;padding:1px 9px;margin-right:6px;vertical-align:1px}
+.s1{background:var(--s1bg);color:var(--s1)}
+.s2{background:var(--s2bg);color:var(--s2)}
+.s3{background:var(--s3bg);color:var(--s3)}
+.s4{background:var(--s4bg);color:var(--s4)}
+.fig{margin:16px 0;text-align:center}
+.fig svg{max-width:100%;height:auto}
+.cap{font-size:13px;color:var(--mu);margin-top:4px}
+table{border-collapse:collapse;width:100%;margin:10px 0;font-size:14px;background:var(--card)}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--code);font-weight:600}
+nav.toc{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin:14px 0 22px;font-size:14px}
+nav.toc ol{margin:4px 0;columns:2;column-gap:28px}
+nav.toc a{color:var(--acc);text-decoration:none}
+nav.toc a:hover{text-decoration:underline}
+</style>
+</head>
+<body>
+<main>
+
+<h1>Hyper-PG: Full-Scope Strict TypeScript PostgreSQL Client Specification</h1>
+<p class="sub">Design specification (Rev 2 — Post-Critic Review). Repository: <code>~/Projects/hyper-pg</code> (private). Shared prerequisites in <code>~/Projects/hyperts</code>: <code>@hyperts/sys/tls</code>, <code>@hyperts/sys/crypto</code> (<code>randomBytes</code>), and compiler <code>realmLocalMake</code> cross-module summary check.</p>
+
+<nav class="toc">
+  <b>Contents</b>
+  <ol>
+    <li><a href="#overview">1. Overview, Goals &amp; Hard Constraints</a></li>
+    <li><a href="#package-layout">2. Package Layout &amp; Module Boundaries</a></li>
+    <li><a href="#sys-prereqs">3. Shared Prerequisites in <code>~/Projects/hyperts</code></a></li>
+    <li><a href="#wire">4. PostgreSQL Wire Protocol v3.0 Codec</a></li>
+    <li><a href="#auth-tls">5. TLS Modes, STARTTLS &amp; SCRAM Auth</a></li>
+    <li><a href="#types">6. PostgreSQL Type System (Binary + Text)</a></li>
+    <li><a href="#errors">7. Structured Errors &amp; Diagnostics</a></li>
+    <li><a href="#query-engine">8. Extended Query, Prepared Cache &amp; Pipelining</a></li>
+    <li><a href="#tx-cancel">9. Transactions, Savepoints &amp; Out-of-Band Cancel</a></li>
+    <li><a href="#cursors-copy">10. Streaming Cursors &amp; COPY Streams</a></li>
+    <li><a href="#listen">11. Dedicated LISTEN / NOTIFY</a></li>
+    <li><a href="#pool">12. Connection Pool, PgBouncer &amp; Multi-Host HA</a></li>
+    <li><a href="#hyperts-subpaths">13. HyperTS Subpaths &amp; <code>hyper-sql</code> Seam</a></li>
+    <li><a href="#testing">14. Docker Test Topologies, Benchmarks &amp; Stages</a></li>
+  </ol>
+</nav>
+
+<section id="overview">
+<h2>1. Overview, Goals &amp; Hard Constraints</h2>
+<p><code>hyper-pg</code> is a private, full-featured PostgreSQL client written in pure strict TypeScript speaking the PostgreSQL v3.0 wire protocol directly over <code>@hyperts/sys/net</code>, <code>@hyperts/sys/tls</code>, and <code>@hyperts/sys/crypto</code> (and <code>node:*</code> under Node 24+). It requires zero <code>libpq</code> C dependency and zero third-party runtime npm packages, and serves as both a standalone client and the native driver foundation for <code>@exprtlabs/hyper-sql</code>.</p>
+
+<div class="note">
+<b>Hard constraints (verified against HyperTS compiler &amp; runtime).</b>
+<ul>
+  <li><b>Strict mode only (<code>F-1560</code>):</b> Compiles under HyperTS <code>strict</code> mode with zero <code>//! level: checked</code> exceptions, zero <code>any</code>, zero <code>as T</code> casts, zero <code>enum</code>, zero <code>namespace</code>, zero <code>Proxy</code>, zero decorators under <code>cli.ts</code>, and zero non-null assertions (<code>!</code>). Dual typecheck (<code>tsconfig.json</code> native + <code>tsconfig.node.json</code> Node) runs on every check.</li>
+  <li><b>Zero module-level heap state in core (<code>threads:module-state-realm</code>):</b> Core modules hold zero module-level <code>let</code> bindings and zero module-level heap constants (<code>Uint8Array</code>, <code>Map</code>, <code>Set</code>, object/array literals). Type registries, scratch buffers, decoders, and timers live on client/pool instances.</li>
+  <li><b>HyperTS builtin limits:</b> <code>new TextDecoder()</code> takes 0 arguments and <code>decode(bytes)</code> takes 1 complete UTF-8 slice; <code>Error</code> subclasses passing <code>ErrorOptions</code> never declare an uninitialized <code>cause</code> field (<code>class:error-cause-field-with-options</code>).</li>
+  <li><b>No regexes for structured syntax:</b> libpq multi-host URIs, PostgreSQL text arrays, composite records, ranges, and identifier quoting use proper character-by-character lexers/scanners.</li>
+  <li><b>Pay only for what you reach (<code>F-262</code>):</b> Core imports zero symbols from <code>@hyperts/threads</code>, <code>@hyperts/di</code>, or <code>@hyperts/schema</code>.</li>
+  <li><b>Node parity (<code>F-22</code>) &amp; idle hygiene (<code>F-936</code>, <code>F-940</code>):</b> Conditional <code>"imports"</code> run identical source on HyperTS native and Node 24+; oversized read buffers compact/shrink when idle; pools shrink idle sockets to <code>min</code>.</li>
+</ul>
+</div>
+
+<h3>Why pure strict TS wire v3.0 instead of wrapping <code>libpq</code></h3>
+<table>
+  <thead><tr><th>Dimension</th><th>Pure strict TS wire v3.0 on <code>@hyperts/sys</code></th><th>C wrapper around <code>libpq</code></th></tr></thead>
+  <tbody>
+    <tr><td>Event loop &amp; realms</td><td>Direct non-blocking integration with <code>ht_loop.h</code> + <code>cork()</code>/<code>uncork()</code> <code>_writev</code>; zero thread-pool stalls</td><td>Requires <code>PQsocket</code> poller hooks or blocking OS threads; global library init friction across realms</td></tr>
+    <tr><td>Cross-target builds (<code>F-25</code>)</td><td>Zero extra C libraries to vendor/cross-compile across macOS/Linux/arm64/x64</td><td>Must build and link full <code>libpq</code> + TLS stack per target</td></tr>
+    <tr><td>Binary wire format &amp; pipelining</td><td>Direct binary decoders (<code>int4</code>, <code>int8</code>, <code>uuid</code>, <code>timestamp</code>, <code>bytea</code>, arrays) into native TS types with zero C-to-JS copy layer</td><td>Copies rows through <code>PGresult</code> heap before converting to JS values</td></tr>
+    <tr><td>Node parity (<code>F-22</code>)</td><td>Identical TS code runs on Node 24 and HyperTS native for oracle testing</td><td>Requires separate JS driver under Node</td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="package-layout">
+<h2>2. Package Layout &amp; Module Boundaries</h2>
+<p><code>hyper-pg</code> lives in <code>~/Projects/hyper-pg</code> as a private ESM package shipping strict TypeScript source directly. Dependencies form a strict downward DAG. Multi-host libpq connection URIs (e.g. <code>postgresql://user@h1:5432,h2:5433/db</code>) are parsed by a dedicated strict character scanner in <code>src/config.ts</code> because WHATWG <code>URL</code> (<code>#url</code>) rejects comma-separated authorities.</p>
+
+<pre><code>// package.json (key sections)
+{
+  "name": "hyper-pg",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".":        "./src/index.ts",
+    "./realms": "./src/realms.ts",
+    "./di":     "./src/di.ts",
+    "./schema": "./src/schema.ts"
+  },
+  "imports": {
+    "#net":    { "native": "@hyperts/sys/net",    "default": "node:net" },
+    "#tls":    { "native": "@hyperts/sys/tls",    "default": "node:tls" },
+    "#crypto": { "native": "@hyperts/sys/crypto", "default": "node:crypto" },
+    "#url":    { "native": "@hyperts/sys/url",    "default": "node:url" },
+    "#buffer": { "native": "@hyperts/sys/buffer", "default": "node:buffer" }
+  }
+}</code></pre>
+
+<div class="fig">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 400" width="980" height="400" role="img" aria-label="Hyper-PG module dependency DAG and optional HyperTS subpaths">
+  <title>Hyper-PG Module Dependency DAG</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;font-size:12px;fill:#18181b}
+    .h{font-weight:700;font-size:13px}
+    .s{font-size:11px;fill:#52525b}
+    .core{fill:#ffffff;stroke:#8aa0b4;stroke-width:1.4}
+    .subp{fill:#eef3fe;stroke:#2f5aa8;stroke-width:1.4}
+    .topo{fill:#fdf4dc;stroke:#8a5a10;stroke-width:1.4}
+    .sys{fill:#e3f6ea;stroke:#14703a;stroke-width:1.4}
+    .ar{fill:none;stroke:#71717a;stroke-width:1.4}
+    @media (prefers-color-scheme: dark){
+      text{fill:#f4f4f5}.s{fill:#a1a1aa}
+      .core{fill:#1c1c20;stroke:#52525b}
+      .subp{fill:#14233f;stroke:#8fb0f0}
+      .topo{fill:#33280b;stroke:#f0c45a}
+      .sys{fill:#12301f;stroke:#6ee79a}
+      .ar{stroke:#a1a1aa}
+    }
+  </style>
+  <defs><marker id="pg1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1L9 5L1 9z" fill="#71717a"/></marker></defs>
+
+  <rect class="subp" x="20" y="14" width="295" height="54" rx="7"/>
+  <text x="167" y="35" text-anchor="middle" class="h">./realms (@hyperts/threads)</text>
+  <text x="167" y="53" text-anchor="middle" class="s">PgRealmHandle · Shared&lt;RealmPgConfig&gt; · asyncDispose</text>
+
+  <rect class="subp" x="342" y="14" width="295" height="54" rx="7"/>
+  <text x="489" y="35" text-anchor="middle" class="h">./di (@hyperts/di)</text>
+  <text x="489" y="53" text-anchor="middle" class="s">PgModule.forRoot · ManagedPgLifecycle (Shutdown)</text>
+
+  <rect class="subp" x="664" y="14" width="296" height="54" rx="7"/>
+  <text x="812" y="35" text-anchor="middle" class="h">./schema (@hyperts/schema)</text>
+  <text x="812" y="53" text-anchor="middle" class="s">pgRowToWireObject + typedQuery&lt;TRow&gt;(..., plan?)</text>
+
+  <rect class="topo" x="20" y="100" width="230" height="62" rx="7"/>
+  <text x="135" y="122" text-anchor="middle" class="h">PgPool &amp; Multi-Host HA</text>
+  <text x="135" y="140" text-anchor="middle" class="s">6 libpq targetSessionAttrs · shrink</text>
+  <text x="135" y="154" text-anchor="middle" class="s">PgBouncer unnamed · tx hygiene</text>
+
+  <rect class="core" x="270" y="100" width="230" height="62" rx="7"/>
+  <text x="385" y="122" text-anchor="middle" class="h">PgClient / PgTransaction</text>
+  <text x="385" y="140" text-anchor="middle" class="s">FIFO cmd queue · LRU stmt cache</text>
+  <text x="385" y="154" text-anchor="middle" class="s">pipeline · savepoints · CancelRequest</text>
+
+  <rect class="core" x="520" y="100" width="210" height="62" rx="7"/>
+  <text x="625" y="122" text-anchor="middle" class="h">PgCursor &amp; PgCopy</text>
+  <text x="625" y="140" text-anchor="middle" class="s">named portal streaming</text>
+  <text x="625" y="154" text-anchor="middle" class="s">COPY IN (Flush) / COPY OUT</text>
+
+  <rect class="core" x="750" y="100" width="210" height="62" rx="7"/>
+  <text x="855" y="122" text-anchor="middle" class="h">PgListener</text>
+  <text x="855" y="140" text-anchor="middle" class="s">dedicated LISTEN / NOTIFY</text>
+  <text x="855" y="154" text-anchor="middle" class="s">reconnect + 63B quoted idents</text>
+
+  <rect class="core" x="20" y="198" width="460" height="58" rx="7"/>
+  <text x="250" y="219" text-anchor="middle" class="h">types/ (Instance TypeRegistry + Binary &amp; Text Codecs)</text>
+  <text x="250" y="237" text-anchor="middle" class="s">int8→bigint · numeric(±Inf)→string · jsonb→string · date/tz · lexer arrays</text>
+
+  <rect class="core" x="500" y="198" width="460" height="58" rx="7"/>
+  <text x="730" y="219" text-anchor="middle" class="h">auth/ &amp; connection/ (Startup, STARTTLS &amp; Framing)</text>
+  <text x="730" y="237" text-anchor="middle" class="s">SSLRequest / PG17 ALPN · ASN.1 DER SCRAM-SHA-256(-PLUS) · SASLprep · MD5</text>
+
+  <rect class="core" x="20" y="290" width="600" height="44" rx="7"/>
+  <text x="320" y="309" text-anchor="middle" class="h">wire/ (PostgreSQL v3.0 Length-Prefixed Message Codec)</text>
+  <text x="320" y="325" text-anchor="middle" class="s">O(n) streaming frame reader · NUL-safe C-strings · owned write chunks · shrinking buffer</text>
+
+  <rect class="core" x="640" y="290" width="320" height="44" rx="7"/>
+  <text x="800" y="309" text-anchor="middle" class="h">errors.ts &amp; config.ts</text>
+  <text x="800" y="325" text-anchor="middle" class="s">numeric codes + SQLSTATE · libpq multi-host scanner</text>
+
+  <rect class="sys" x="20" y="352" width="940" height="34" rx="7"/>
+  <text x="490" y="373" text-anchor="middle" class="h">Conditional Imports: #net · #tls · #crypto · #buffer  (&quot;native&quot; → @hyperts/sys/* | &quot;default&quot; → node:*)</text>
+
+  <path class="ar" d="M167 68 L135 100" marker-end="url(#pg1)"/>
+  <path class="ar" d="M489 68 L175 100" marker-end="url(#pg1)"/>
+  <path class="ar" d="M812 68 L440 100" marker-end="url(#pg1)"/>
+  <path class="ar" d="M135 162 L320 162" marker-end="url(#pg1)"/>
+  <path class="ar" d="M385 162 L290 198" marker-end="url(#pg1)"/>
+  <path class="ar" d="M385 162 L650 198" marker-end="url(#pg1)"/>
+  <path class="ar" d="M625 162 L690 198" marker-end="url(#pg1)"/>
+  <path class="ar" d="M855 162 L780 198" marker-end="url(#pg1)"/>
+  <path class="ar" d="M250 256 L250 290" marker-end="url(#pg1)"/>
+  <path class="ar" d="M730 256 L470 290" marker-end="url(#pg1)"/>
+  <path class="ar" d="M730 256 L770 290" marker-end="url(#pg1)"/>
+  <path class="ar" d="M730 256 L730 352" marker-end="url(#pg1)"/>
+</svg>
+<div class="cap">Figure 1. Strict one-way module DAG. Core holds zero module-level heap state and zero dependency on optional HyperTS subpaths.</div>
+</div>
+</section>
+
+<section id="sys-prereqs">
+<h2>3. Shared Prerequisites in <code>~/Projects/hyperts</code></h2>
+<p>Three focused, general-purpose upgrades in <code>~/Projects/hyperts</code> serve both <code>hyper-pg</code> and <code>hyper-redis</code>:</p>
+
+<h3>3.1 <code>@hyperts/sys/crypto</code>: Cryptographic Random Bytes</h3>
+<ul>
+  <li>Add <code>randomBytes(size: number): Buffer</code> backed by <code>RAND_bytes</code> in <code>crypto_openssl.c</code> and OS CSPRNG (<code>arc4random_buf</code> / <code>getrandom</code> / <code>BCryptGenRandom</code>) in <code>crypto_mbedtls.c</code>. Required for RFC 5802 / 7677 SCRAM-SHA-256 client nonces.</li>
+</ul>
+
+<h3>3.2 <code>@hyperts/sys/tls</code>: STARTTLS Upgrade, ALPN, Peer Cert &amp; Node Parity</h3>
+<table>
+  <thead><tr><th>Capability</th><th>Node 24-Parity API Shape</th><th>Native Seam Details</th></tr></thead>
+  <tbody>
+    <tr><td><b>Existing-socket upgrade (STARTTLS)</b></td><td><code>ConnectionOptions</code> becomes a tagged union: <code>{ socket: Socket; servername?: string; ... } | { host: string; port: number; ... }</code></td><td>Transfers the connected <code>Socket</code>'s underlying <code>_handle</code> + TCP options to <code>TLSSocket</code>, drains any already-buffered plain bytes into <code>sys_tls_feed</code>, and starts <code>sys_tls_new</code> + <code>handshake()</code> immediately (no second TCP <code>connect</code>).</td></tr>
+    <tr><td><b>ALPN negotiation &amp; verification</b></td><td><code>ALPNProtocols?: readonly string[]</code> + <code>readonly alpnProtocol: string | false</code> on <code>TLSSocket</code></td><td>Adds <code>tlsb_alpn_selected</code> in <code>tls.h</code> (OpenSSL <code>SSL_get0_alpn_selected</code>; mbedTLS <code>mbedtls_ssl_get_alpn_protocol</code>). Required for PG 17 <code>sslnegotiation=direct</code> anti-downgrade verification (<code>socket.alpnProtocol === 'postgresql'</code>).</td></tr>
+    <tr><td><b>Peer leaf certificate DER</b></td><td><code>socket.getPeerCertificate(): { readonly raw?: Uint8Array }</code> (returns <code>{}</code> when no peer cert exists, matching Node 24)</td><td>Adds <code>tlsb_peer_cert_der</code> in <code>tls.h</code> (OpenSSL <code>SSL_get1_peer_certificate</code> + <code>i2d_X509</code>; mbedTLS <code>mbedtls_ssl_get_peer_cert</code> <code>raw.p/len</code>).</td></tr>
+    <tr><td><b>mTLS, verification &amp; TCP options</b></td><td><code>cert</code>, <code>key</code> (recoverable JS error via <code>tls_user_error</code>, never <code>ht_fatal</code>), <code>rejectUnauthorized</code>, <code>checkServerIdentity?: (hostname: string, cert: PeerCertificate) =&gt; Error | undefined</code> (for <code>verify-ca</code>), plus forwarded <code>signal</code>/<code>timeout</code>/<code>noDelay</code>/<code>keepAlive</code>/<code>keepAliveInitialDelay</code>/<code>family</code></td><td>Adds <code>READ_OPTIONS</code> + forwarding in <code>tls.ts</code>; OpenSSL <code>PEM_read_bio_X509</code> + <code>SSL_CTX_use_certificate</code> + <code>SSL_CTX_add1_chain_cert</code> + <code>SSL_CTX_check_private_key</code>; mbedTLS <code>own_cert</code>/<code>own_key</code> owned inside <code>struct tls_config</code>.</td></tr>
+  </tbody>
+</table>
+
+<h3>3.3 <code>@hyperts/compiler</code> &amp; <code>@hyperts/sys</code>: Multi-Realm Socket Safety (Shared across <code>hyper-pg</code>, <code>hyper-redis</code>, <code>hyper-nats</code>)</h3>
+<ul>
+  <li>Verified in <code>packages/compiler/core/src/threads-rule.ts:2118-2127, 1780, 1895-1898</code>: upgrade <code>realmLocalMake</code> (and <code>summary.ts</code>) from <code>'task'</code> to <code>'compute'</code> summary verification so <code>const db = realmLocal(() =&gt; new PgRealmHandle(cfg))</code> compiles cleanly for imported classes and subclasses.</li>
+  <li>Verified in <code>packages/sys/src/net.ts:202,229</code> (<code>let adoptFailure</code>, <code>let autoSelectFamilyDefault</code>), <code>tls.ts:58-59</code> (unfrozen <code>READ_OPTIONS</code>/<code>READ_KEYS</code>), and <code>timers.ts:13-14</code> (<code>let warned*</code>): eliminate or realm-isolate these module-level globals so <code>@hyperts/sys/net</code>, <code>/tls</code>, and <code>/timers</code> pass <code>computeRefusals</code> inside <code>serve()</code> realms (otherwise multi-realm I/O falls back to a main-realm <code>SharedChannel</code> actor). Note also <code>stream.ts:2024-2031</code> requires 3-arg <code>socket.write(chunk, undefined, cb)</code> / <code>end(undefined, undefined, cb)</code>.</li>
+</ul>
+</section>
+
+<section id="wire">
+<h2>4. PostgreSQL Wire Protocol v3.0 Codec</h2>
+<p>PostgreSQL v3.0 frames every regular message as <code>1-byte ASCII tag + Int32BE length (including the 4 length bytes) + payload</code>. <code>StartupMessage</code>, <code>SSLRequest</code>, and <code>CancelRequest</code> omit the leading tag.</p>
+
+<ul>
+  <li><b>Streaming O(n) message decoder (<code>WireDecoder</code>):</b> Instance-owned read buffer (<code>readPos</code>, <code>writePos</code>). Checks <code>msgLen &gt;= 4</code> and <code>msgLen &lt;= maxMessageBytes</code> (default <code>512 MiB</code>) <b>before</b> allocating. Decodes every backend message including <code>NegotiateProtocolVersion</code> (<code>'v'</code>) and <code>ErrorResponse</code> (<code>'E'</code>) during <code>SSLRequest</code>.</li>
+  <li><b>Compaction &amp; idle shrinking (<code>F-936</code>, <code>F-940</code>):</b> Drops buffers <code>&gt; 65536</code> bytes when drained, and compacts into a fresh <code>16384</code>-byte buffer whenever unread tail <code>writePos - readPos &lt;= 16384</code> inside an oversized buffer.</li>
+  <li><b>C-string NUL-byte validation:</b> Rejects any string containing <code>'\0'</code> before writing C-string wire fields (<code>StartupMessage</code> params, <code>Parse</code> SQL/name, <code>Bind</code> portal/stmt, <code>CopyFail</code> message, text-format params) with <code>PgProtocolError (2002)</code> so framing cannot be corrupted.</li>
+  <li><b>Owned write chunks &amp; cork safety:</b> Encodes into owned <code>Uint8Array</code> chunks (copying caller <code>Uint8Array</code> params) and wraps socket writes in <code>try { socket.cork(); ... } finally { socket.uncork(); }</code> so corked or <code>EAGAIN</code>-queued writes never alias or leak cork state.</li>
+  <li><b>Shared diagnostic field parser (Barrier 2):</b> Both <code>ErrorResponse</code> (<code>'E'</code>) and <code>NoticeResponse</code> (<code>'N'</code>) call one shared <code>parseDiagnosticFields()</code> function.</li>
+</ul>
+</section>
+
+<section id="auth-tls">
+<h2>5. TLS Modes, STARTTLS &amp; SCRAM Authentication</h2>
+
+<div class="fig">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 264" width="980" height="264" role="img" aria-label="PostgreSQL Startup, STARTTLS/Direct TLS, SCRAM-SHA-256 Auth, and Extended Query Paths">
+  <title>PostgreSQL Startup, TLS &amp; Extended Query Flow</title>
+  <style>
+    text{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;font-size:12px;fill:#18181b}
+    .h{font-weight:700;font-size:13px}
+    .s{font-size:11px;fill:#52525b}
+    .st{fill:#ffffff;stroke:#8aa0b4;stroke-width:1.4}
+    .tls{fill:#eef3fe;stroke:#2f5aa8;stroke-width:1.4}
+    .ok{fill:#e3f6ea;stroke:#14703a;stroke-width:1.4}
+    .warn{fill:#fdf4dc;stroke:#8a5a10;stroke-width:1.4}
+    .ar{fill:none;stroke:#71717a;stroke-width:1.4}
+    @media (prefers-color-scheme: dark){
+      text{fill:#f4f4f5}.s{fill:#a1a1aa}
+      .st{fill:#1c1c20;stroke:#52525b}
+      .tls{fill:#14233f;stroke:#8fb0f0}
+      .ok{fill:#12301f;stroke:#6ee79a}
+      .warn{fill:#33280b;stroke:#f0c45a}
+      .ar{stroke:#a1a1aa}
+    }
+  </style>
+  <defs><marker id="pg2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1L9 5L1 9z" fill="#71717a"/></marker></defs>
+
+  <rect class="st" x="16" y="18" width="142" height="54" rx="7"/>
+  <text x="87" y="40" text-anchor="middle" class="h">1. Connect</text>
+  <text x="87" y="57" text-anchor="middle" class="s">TCP / Unix socket</text>
+
+  <rect class="tls" x="186" y="18" width="214" height="54" rx="7"/>
+  <text x="293" y="40" text-anchor="middle" class="h">2. TLS Negotiation</text>
+  <text x="293" y="57" text-anchor="middle" class="s">SSLRequest ('S'/'N'/'E') · PG17 ALPN</text>
+
+  <rect class="warn" x="428" y="18" width="212" height="54" rx="7"/>
+  <text x="534" y="40" text-anchor="middle" class="h">3. Startup &amp; Auth</text>
+  <text x="534" y="57" text-anchor="middle" class="s">UTF8+ISO · SCRAM(-PLUS) · MD5</text>
+
+  <rect class="ok" x="668" y="18" width="296" height="54" rx="7"/>
+  <text x="816" y="40" text-anchor="middle" class="h">4. Ready ('I')</text>
+  <text x="816" y="57" text-anchor="middle" class="s">BackendKeyData + ParameterStatus</text>
+
+  <path class="ar" d="M158 45 L186 45" marker-end="url(#pg2)"/>
+  <path class="ar" d="M400 45 L428 45" marker-end="url(#pg2)"/>
+  <path class="ar" d="M640 45 L668 45" marker-end="url(#pg2)"/>
+
+  <rect class="tls" x="16" y="108" width="296" height="66" rx="7"/>
+  <text x="164" y="129" text-anchor="middle" class="h">Cache Hit (1 RTT Binary)</text>
+  <text x="164" y="147" text-anchor="middle" class="s">Bind(stmt, OID-matched binary params,</text>
+  <text x="164" y="162" text-anchor="middle" class="s">per-col binary/text) + Execute + Sync</text>
+
+  <rect class="st" x="342" y="108" width="296" height="66" rx="7"/>
+  <text x="490" y="129" text-anchor="middle" class="h">Cache Miss (1 RTT Safe Text)</text>
+  <text x="490" y="147" text-anchor="middle" class="s">Parse(OID=0) + Describe('S') + Bind(text)</text>
+  <text x="490" y="162" text-anchor="middle" class="s">+ Execute + Sync (commits on ParseComplete)</text>
+
+  <rect class="warn" x="668" y="108" width="296" height="66" rx="7"/>
+  <text x="816" y="129" text-anchor="middle" class="h">Out-of-Band Cancel (AbortSignal)</text>
+  <text x="816" y="147" text-anchor="middle" class="s">Short socket to resolved remoteAddress/path</text>
+  <text x="816" y="162" text-anchor="middle" class="s">→ CancelRequest(pid, key) → 57014 + Ready</text>
+
+  <rect class="st" x="16" y="198" width="948" height="48" rx="7"/>
+  <text x="490" y="218" text-anchor="middle" class="h">Async Backend Messages Handled at Any Time</text>
+  <text x="490" y="236" text-anchor="middle" class="s">NoticeResponse ('N') → onNotice · NotificationResponse ('A') → PgListener · ParameterStatus ('S') → update session params</text>
+</svg>
+<div class="cap">Figure 2. Startup/TLS negotiation, safe 1-RTT text cache-miss vs. binary cache-hit extended query paths, and out-of-band <code>CancelRequest</code>.</div>
+</div>
+
+<h3>5.1 Tagged SSL Configuration &amp; Startup Parameters (Barrier 1)</h3>
+<pre><code>export type SslConfig =
+  | { readonly mode: 'disable' }
+  | { readonly mode: 'prefer';      readonly negotiation?: 'postgres' | 'direct'; readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string }
+  | { readonly mode: 'require';     readonly negotiation?: 'postgres' | 'direct'; readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string }
+  | { readonly mode: 'verify-ca';   readonly negotiation?: 'postgres' | 'direct'; readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string }
+  | { readonly mode: 'verify-full'; readonly negotiation?: 'postgres' | 'direct'; readonly ca?: string; readonly cert?: string; readonly key?: string; readonly servername?: string }</code></pre>
+<ul>
+  <li><b>Unix socket SSL rule:</b> Unix domain sockets do not run <code>SSLRequest</code>. <code>mode: 'disable' | 'prefer'</code> connects cleartext; explicit <code>mode: 'require' | 'verify-ca' | 'verify-full'</code> on a Unix socket fails fast with <code>PgConnectionError (1003)</code>.</li>
+  <li><b>PG 17 <code>negotiation: 'direct'</code> anti-downgrade:</b> Connects with <code>ALPNProtocols: ['postgresql']</code> and verifies <code>socket.alpnProtocol === 'postgresql'</code> immediately on <code>'secureConnect'</code>; mismatch destroys the socket with <code>PgConnectionError (1003)</code>.</li>
+  <li><b><code>SSLRequest</code> responses:</b> Handles <code>'S'</code> (upgrade via <code>tls.connect({ socket, ... })</code>), <code>'N'</code> (cleartext on <code>'prefer'</code>, else <code>1003</code>), and <code>'E'</code> (<code>ErrorResponse</code> from old/misconfigured servers).</li>
+  <li><b>Mandatory startup session parameters:</b> <code>StartupMessage</code> always sends <code>client_encoding: 'UTF8'</code> and <code>DateStyle: 'ISO, MDY'</code> (in addition to <code>user</code>, <code>database</code>, <code>application_name</code>, and optional user <code>options</code>) so 0-arg <code>TextDecoder</code> and ISO text date/timestamp decoders never see non-UTF8 bytes or locale-dependent dates.</li>
+</ul>
+
+<h3>5.2 SCRAM-SHA-256 / SCRAM-SHA-256-PLUS, MD5 &amp; Cleartext Auth</h3>
+<ul>
+  <li><b>ASN.1 DER X.509 <code>signatureAlgorithm</code> parser (<code>src/auth/x509.ts</code>):</b> Reads the leaf peer certificate's <code>Certificate.signatureAlgorithm</code> OID from <code>getPeerCertificate().raw</code> (supporting RSA, ECDSA, and RSASSA-PSS parameter hash OIDs). Per RFC 5929 §4.1: maps MD5/SHA-1/SHA-256 signatures to SHA-256, SHA-384 to SHA-384, SHA-512 to SHA-512, and cleanly falls back to non-PLUS (or fails if <code>channelBinding: 'require'</code>) for certificates with undefined channel-binding hash algorithms (Ed25519/Ed448).</li>
+  <li><b>RFC 5802 §5 channel-binding header &amp; downgrade protection:</b>
+    <ul>
+      <li>Server offers <code>SCRAM-SHA-256-PLUS</code> + TLS peer cert hash available &rarr; send <code>p=tls-server-end-point,,</code> with bound cert hash.</li>
+      <li>TLS active + peer cert hash available, server offers only <code>SCRAM-SHA-256</code> &rarr; send <code>y,,</code> (detects MITM stripping <code>-PLUS</code>!).</li>
+      <li>No TLS (or no supported channel-binding hash) &rarr; send <code>n,,</code>.</li>
+    </ul>
+  </li>
+  <li><b>Full RFC 5802 / 7677 compliance:</b>
+    <ul>
+      <li>Applies <b>SASLprep</b> (RFC 4013) normalization to passwords and escapes <code>','</code>/<code>'='</code> as <code>=2C</code>/<code>=3D</code> in <code>n=</code>.</li>
+      <li>Generates 18 random bytes via <code>#crypto</code> <code>randomBytes(18)</code> (base64 <code>c-nonce</code>); verifies server <code>r=</code> starts with and extends <code>c-nonce</code>; rejects unknown mandatory <code>m=</code> extensions; enforces iteration floor <code>&gt;= 4096</code> and cap <code>&lt;= 1_000_000</code>.</li>
+      <li>Compares <code>ServerSignature</code> (<code>v=</code>) using a pure-TS constant-time XOR byte comparison and requires <code>scramVerified === true</code> before accepting <code>AuthenticationOk</code> (prevents rogue server skipping <code>AuthenticationSASLFinal</code>).</li>
+    </ul>
+  </li>
+  <li><b><code>MD5Password</code> &amp; <code>CleartextPassword</code>:</b> MD5 via <code>#crypto</code> <code>createHash('md5')</code>; cleartext over non-TLS TCP blocked by default unless <code>allowCleartextOverPlaintext: true</code>.</li>
+</ul>
+</section>
+
+<section id="types">
+<h2>6. PostgreSQL Type System (Binary + Text Codecs)</h2>
+<p>Every built-in PostgreSQL OID has both a <b>binary codec</b> and a <b>text codec</b> registered on an instance-owned <code>TypeRegistry</code> (zero module-level maps). No regexes are used anywhere in parsing.</p>
+
+<h3>6.1 Strict Type Mapping</h3>
+<table>
+  <thead><tr><th>PostgreSQL Type (OID)</th><th>Wire Format</th><th>Strict TS Type</th><th>Edge Cases Handled</th></tr></thead>
+  <tbody>
+    <tr><td><code>bool</code> (16)</td><td>Binary / Text</td><td><code>boolean</code></td><td>1 byte or <code>'t'</code>/<code>'f'</code></td></tr>
+    <tr><td><code>int2</code> (21), <code>int4</code> (23), <code>oid</code> (26)</td><td>Binary / Text</td><td><code>number</code></td><td>Exact signed 16/32-bit / unsigned 32-bit</td></tr>
+    <tr><td><code>int8</code> (20)</td><td>Binary / Text</td><td><code>bigint</code></td><td>Full signed 64-bit; optional <code>int8AsNumber</code> codec throws <code>PgProtocolError (2004)</code> on overflow</td></tr>
+    <tr><td><code>float4</code> (700), <code>float8</code> (701)</td><td>Binary / Text</td><td><code>number</code></td><td>IEEE 754 BE, incl. <code>NaN</code>, <code>Infinity</code>, <code>-Infinity</code></td></tr>
+    <tr><td><code>numeric</code> (1700)</td><td>Binary / Text</td><td><code>string</code></td><td>PG base-10000 binary decoder handling positive (<code>0x0000</code>), negative (<code>0x4000</code>), <code>NaN</code> (<code>0xC000</code>), and PG 14+ <code>+Infinity</code> (<code>0xD000</code>) / <code>-Infinity</code> (<code>0xF000</code>)</td></tr>
+    <tr><td><code>text</code> (25), <code>varchar</code> (1043), <code>bpchar</code> (1042), <code>name</code> (19), <code>uuid</code> (2950), <code>inet</code> (869), <code>cidr</code> (650)</td><td>Binary / Text</td><td><code>string</code></td><td>Canonical lowercase <code>uuid</code>; full IPv4/IPv6 CIDR formatting</td></tr>
+    <tr><td><code>bytea</code> (17)</td><td>Binary / Text</td><td><code>Uint8Array</code></td><td>Direct binary slice; <code>\x</code> hex + legacy octal escape scanner in text mode</td></tr>
+    <tr><td><code>json</code> (114), <code>jsonb</code> (3802)</td><td>Binary / Text</td><td><code>string</code></td><td>Raw UTF-8 JSON (strips <code>0x01</code> version byte on binary <code>jsonb</code>); zero wasted <code>JSON.parse</code></td></tr>
+    <tr><td><code>timestamptz</code> (1184)</td><td>Binary / Text</td><td><code>Date | 'infinity' | '-infinity'</code> (or <code>bigint</code> &mu;s opt-in)</td><td>Int64 &mu;s since PG epoch <code>2000-01-01T00:00:00Z</code>; handles <code>±infinity</code> (<code>INT64_MAX</code>/<code>INT64_MIN</code>) explicitly without producing <code>Invalid Date</code>; opt-in <code>timestamptzMode: 'micros'</code> preserves full microsecond precision and years outside JS <code>Date</code> bounds</td></tr>
+    <tr><td><code>date</code> (1082), <code>timestamp</code> (1114), <code>time</code> (1083), <code>timetz</code> (1266)</td><td>Binary / Text</td><td><code>string</code> (ISO 8601, incl. <code>'infinity'</code>/<code>'-infinity'</code>)</td><td>Binary <code>timetz</code> inverts PostgreSQL's West-positive timezone offset sign to ISO <code>±HH:MM</code></td></tr>
+    <tr><td><code>interval</code> (1186)</td><td>Binary / Text</td><td><code>PgInterval</code> (<code>{ months, days, microseconds: bigint }</code>)</td><td>Preserves exact 3-component PostgreSQL interval</td></tr>
+    <tr><td>Built-in arrays (<code>_int4</code>, <code>_int8</code>, <code>_text</code>, <code>_uuid</code>, <code>_bool</code>, <code>_float8</code>, <code>_numeric</code>, <code>_bytea</code>, <code>_jsonb</code>, ...)</td><td>Binary / Text</td><td><code>readonly (PgValue)[]</code></td><td>Binary header parses <code>ndim</code>, <code>hasNull</code>, <code>elemOid</code>, and per-dimension <code>(dim, lbound)</code> pairs; character-scanner text parser supports optional <code>[lbound:ubound]=</code> prefixes, quoted escapes, and <code>NULL</code> vs <code>"NULL"</code></td></tr>
+  </tbody>
+</table>
+
+<h3>6.2 Parameters &amp; Per-Instance Custom Registry</h3>
+<ul>
+  <li><b><code>PgParam</code> union:</b> <code>null | boolean | number | bigint | string | Uint8Array | Date | PgTypedParam | readonly PgParam[]</code>. Explicit tagged helpers (<code>pg.int4(n)</code>, <code>pg.int8(b)</code>, <code>pg.numeric(s)</code>, <code>pg.jsonb(jsonStr)</code>, <code>pg.uuid(s)</code>, <code>pg.array(oid, items)</code>, <code>pg.custom(oid, value)</code>) carry exact OIDs.</li>
+  <li><b>Custom OID pre-warming:</b> Custom type/enum/extension OIDs are resolved via explicit <code>await pool.registerTypes(names)</code> (or <code>client.registerTypes(names)</code>) on an idle connection — never lazily firing hidden <code>pg_type</code> queries mid-<code>pipeline()</code> or inside an aborted transaction (<code>ReadyForQuery('E')</code>).</li>
+</ul>
+</section>
+
+<section id="errors">
+<h2>7. Structured Errors &amp; Diagnostics</h2>
+<p>Every error inherits from <code>PgError</code>, carries a stable numeric <code>code</code>, initializes all <code>readonly</code> fields explicitly in its constructor (under <code>strictPropertyInitialization</code>), and passes <code>options</code> to <code>super(message, options)</code> without declaring a <code>cause</code> field.</p>
+
+<pre><code>export class PgError extends Error {
+  readonly code: number
+  constructor(code: number, message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.code = code
+  }
+}
+export class PgConnectionError extends PgError {
+  readonly endpoint: string | undefined
+  constructor(code: number, message: string, endpoint?: string, options?: ErrorOptions) {
+    super(code, message, options); this.endpoint = endpoint
+  }
+}
+export class PgProtocolError extends PgError { }
+export class PgTimeoutError extends PgError {
+  readonly timeoutMs: number
+  constructor(code: number, message: string, timeoutMs: number, options?: ErrorOptions) {
+    super(code, message, options); this.timeoutMs = timeoutMs
+  }
+}
+export class PgDatabaseError extends PgError {
+  readonly sqlState: string; readonly severity: string
+  readonly detail: string | undefined; readonly hint: string | undefined
+  readonly position: number | undefined; readonly internalPosition: number | undefined
+  readonly internalQuery: string | undefined; readonly where: string | undefined
+  readonly schema: string | undefined; readonly table: string | undefined
+  readonly column: string | undefined; readonly dataType: string | undefined
+  readonly constraint: string | undefined; readonly routine: string | undefined
+  constructor(code: number, diag: PgDiagnosticFields) { ... }
+}
+export class PgSchemaError extends PgError {
+  readonly issues: readonly unknown[]
+  constructor(code: number, message: string, issues: readonly unknown[], options?: ErrorOptions) {
+    super(code, message, options); this.issues = issues
+  }
+}</code></pre>
+
+<table>
+  <thead><tr><th>Range</th><th>Class</th><th>Codes &amp; Meaning</th></tr></thead>
+  <tbody>
+    <tr><td><code>1000–1099</code></td><td><code>PgConnectionError</code></td><td><code>1001</code> connect failed · <code>1002</code> connection dropped mid-query · <code>1003</code> TLS/ALPN required or rejected · <code>1004</code> auth / SCRAM verify failed · <code>1005</code> client/pool/tx closed or already settled · <code>1006</code> invalid URL/config or conflicting options · <code>1007</code> no host matched <code>targetSessionAttrs</code></td></tr>
+    <tr><td><code>2000–2099</code></td><td><code>PgProtocolError</code></td><td><code>2001</code> invalid message tag/length · <code>2002</code> malformed binary/text value or NUL in C-string · <code>2003</code> max message size exceeded · <code>2004</code> <code>int8</code> overflow in number codec · <code>2005</code> unexpected protocol state/message</td></tr>
+    <tr><td><code>3000–3099</code></td><td><code>PgTimeoutError</code></td><td><code>3001</code> connect timeout · <code>3002</code> query/statement timeout · <code>3003</code> pool acquire timeout · <code>3004</code> query canceled via <code>AbortSignal</code></td></tr>
+    <tr><td><code>4000–4099</code></td><td><code>PgDatabaseError</code></td><td><code>4000</code> server <code>ERROR</code> · <code>4001</code> integrity constraint (<code>23xxx</code>) · <code>4002</code> serialization/deadlock (<code>40001</code>/<code>40P01</code>) · <code>4003</code> query canceled (<code>57014</code>) · <code>4004</code> syntax/access/schema error (<code>42xxx</code>) · <code>4005</code> <code>FATAL</code>/<code>PANIC</code> · <code>4006</code> cached plan invalidation (<code>0A000</code>)</td></tr>
+    <tr><td><code>6000–6099</code></td><td><code>PgSchemaError</code></td><td><code>6001</code> parameter encode validation failed · <code>6002</code> row decode validation failed · <code>6003</code> unexpected row count in <code>typedOne</code></td></tr>
+  </tbody>
+</table>
+</section>
+
+<section id="query-engine">
+<h2>8. Extended Query, Prepared Statement Cache &amp; Pipelining</h2>
+<ul>
+  <li><b>Per-connection FIFO command queue:</b> Every <code>PgClient</code> serializes top-level operations (<code>query</code>, <code>simple</code>, <code>pipeline</code>, <code>cursor</code>, <code>copyIn</code>, <code>copyOut</code>, <code>transaction</code>) through an internal FIFO promise lock so concurrent calls on one connection never interleave wire messages.</li>
+  <li><b>Safe 1-RTT cache-miss vs. binary cache-hit protocol:</b>
+    <ul>
+      <li><b>Prepared mode (tagged union):</b> <code>preparedStatements: { readonly kind: 'lru'; readonly max: number } | { readonly kind: 'unnamed' }</code> (default <code>{ kind: 'lru', max: 512 }</code>; <code>{ kind: 'unnamed' }</code> for PgBouncer transaction pooling).</li>
+      <li><b>Cache miss (1 RTT, safe text):</b> Sends <code>Parse(name, sql, paramOids)</code> with <code>OID = 0</code> for untyped JS params (and exact OID for <code>Uint8Array</code> &rarr; <code>17</code> or explicit <code>PgTypedParam</code>s) + <code>Describe('S', name)</code> + <code>Bind</code> with <b>text format (`0`)</b> for inferred params and <b>text result format (`0`)</b> + <code>Execute(0)</code> + <code>Sync</code>. Commits <code>name</code> + cached <code>ParameterDescription</code> + <code>RowDescription</code> into the LRU <b>only upon receiving <code>ParseComplete</code></b>.</li>
+      <li><b>Cache hit (1 RTT, binary):</b> Uses the cached <code>ParameterDescription</code> and <code>RowDescription</code> to send OID-matched binary params (where encoder exists) and per-column result formats (<code>1</code> binary iff <code>TypeRegistry</code> has a binary decoder for <code>field.typeOid</code>, else <code>0</code> text for enums/domains/unknown extension types).</li>
+      <li><b>Optional 2-RTT <code>prepare(sql)</code>:</b> Explicitly sends <code>Parse + Describe('S') + Sync</code> first so even the very first execution uses binary result decoding (ideal for large-row queries).</li>
+      <li><b>Monotonic statement names &amp; LRU eviction:</b> Statement IDs are monotonic (<code>_hpg_1</code>, <code>_hpg_2</code>, ...) and never reused, preventing name collisions even if a prior <code>Close('S')</code> was discarded inside an errored pipeline.</li>
+      <li><b>Cached-plan invalidation retry:</b> Auto-evicts and retries once <b>only</b> when <code>sqlState === '0A000'</code> AND <code>routine === 'RevalidateCachedQuery'</code> (or exact cached-plan message), <code>ReadyForQuery === 'I'</code>, and outside <code>pipeline()</code>.</li>
+    </ul>
+  </li>
+  <li><b>PostgreSQL Wire Pipelining (<code>pipeline()</code>):</b> Sends <code>Parse/Bind/Execute</code> batches with <code>Flush</code> and a single trailing <code>Sync</code>, reading incoming replies concurrently with writing large batches (preventing TCP send/recv buffer deadlocks). Resolves per item as <code>{ readonly kind: 'ok'; readonly result: QueryResult } | { readonly kind: 'err'; readonly error: PgError } | { readonly kind: 'aborted' }</code>.</li>
+  <li><b>Simple Query explicit entry:</b> <code>simple(sql)</code> sends <code>'Q'</code> for multi-statement DDL/migrations and returns <code>readonly SimpleQueryResult[]</code>.</li>
+</ul>
+</section>
+
+<section id="tx-cancel">
+<h2>9. Transactions, Savepoints &amp; Out-of-Band Cancellation</h2>
+<ul>
+  <li><b>Scoped transactions &amp; handle invalidation:</b> <code>pool.transaction(fn, opts)</code> / <code>client.transaction(fn, opts)</code> issues <code>BEGIN ...</code>, runs <code>fn(tx)</code>, and executes <code>COMMIT</code> or <code>ROLLBACK</code>. As soon as <code>transaction()</code> settles, the <code>tx</code> handle is marked closed — any leaked reference called afterward throws <code>PgConnectionError (1005)</code> instead of touching a recycled pooled connection.</li>
+  <li><b>Nested Savepoints:</b> <code>tx.savepoint(fn)</code> uses monotonic <code>_hpg_sp_N</code> names: <code>SAVEPOINT</code> &rarr; <code>RELEASE SAVEPOINT</code> on resolve, or <code>ROLLBACK TO SAVEPOINT</code> + <code>RELEASE SAVEPOINT</code> on throw.</li>
+  <li><b>Serialization / Deadlock retry helper:</b> <code>pool.transactionWithRetry(fn, { maxAttempts, isolationLevel: 'serializable' })</code> retries fresh transactions with jittered exponential backoff only on SQLSTATE <code>40001</code> or <code>40P01</code>.</li>
+  <li><b>Out-of-Band <code>CancelRequest</code> (<code>AbortSignal</code> &amp; <code>queryTimeoutMs</code>):</b>
+    <ul>
+      <li>Pre-aborted <code>signal</code> rejects immediately with <code>PgTimeoutError (3004)</code> before writing anything.</li>
+      <li>If aborted before <code>BackendKeyData</code> has arrived (during startup), destroys the socket immediately.</li>
+      <li>When active on the server, opens a short-lived socket to the main socket's <b>resolved <code>remoteAddress</code> + <code>remotePort</code></b> (or Unix socket <code>path</code>, never re-resolving DNS to a different IP), sends <code>CancelRequest(backendPid, secretKey)</code>, and waits up to <code>cancelGraceMs</code> (default <code>2_000</code>) for <code>57014</code> + <code>ReadyForQuery</code> before falling back to socket destroy.</li>
+    </ul>
+  </li>
+</ul>
+</section>
+
+<section id="cursors-copy">
+<h2>10. Streaming Cursors &amp; COPY Streams</h2>
+<h3>10.1 Named Portal Cursors</h3>
+<ul>
+  <li><code>tx.cursor(sql, params?, { batchSize })</code> validates <code>batchSize &gt;= 1</code> (rejecting <code>&lt;= 0</code>, which PostgreSQL treats as unlimited rows), binds a named portal (<code>_hpg_p_N</code>) inside an active transaction, and loops <code>Execute(portal, batchSize) + Flush</code> until <code>CommandComplete</code>.</li>
+  <li><b>Error recovery:</b> If <code>Execute</code> yields <code>ErrorResponse</code> (entering PG discard-until-<code>Sync</code> mode), sends <code>Sync</code> only (waiting for <code>ReadyForQuery('E')</code>, never hanging for <code>CloseComplete</code>). On normal exit or early <code>break</code>, sends <code>Close('P', portal) + Sync</code>.</li>
+</ul>
+
+<h3>10.2 COPY Streaming (<code>COPY ... FROM STDIN</code> / <code>COPY ... TO STDOUT</code>)</h3>
+<ul>
+  <li><b><code>copyIn(sql, chunks, opts?)</code>:</b> Enters <code>CopyInResponse</code> via <code>Parse + Bind + Execute + Flush</code> (never <code>Sync</code> before <code>CopyDone</code>/<code>CopyFail</code>!), reads incoming backend <code>ErrorResponse</code> <b>concurrently</b> while pumping <code>CopyData</code> (respecting <code>'drain'</code>), then sends <code>CopyDone + Sync</code> (or <code>CopyFail + Sync</code> on producer throw/abort) and awaits <code>ReadyForQuery</code>.</li>
+  <li><b><code>copyOut(sql, opts?)</code>:</b> Enters <code>CopyOutResponse</code> and yields <code>Uint8Array</code> chunks via bounded <code>AsyncIterable</code> with socket <code>pause()</code>/<code>resume()</code> backpressure. On early <code>break</code> or <code>AbortSignal</code>, issues <code>CancelRequest</code> and drains remaining <code>CopyData</code> up to <code>cancelGraceMs</code> (or destroys the socket if over grace) so unread <code>CopyData</code> frames never corrupt subsequent queries.</li>
+</ul>
+</section>
+
+<section id="listen">
+<h2>11. Dedicated LISTEN / NOTIFY</h2>
+<p><code>PgListener</code> wraps a dedicated connection (forbidden when <code>preparedStatements</code> / pool is configured for PgBouncer transaction pooling — throws <code>PgConnectionError (1006)</code>):</p>
+<ul>
+  <li><b>Safe identifier quoting &amp; length check:</b> Validates channel names are non-empty, contain no <code>'\0'</code>, and fit within PostgreSQL's 63-byte UTF-8 <code>NAMEDATALEN - 1</code> limit before quoting with <code>"..."</code> (doubling internal <code>"</code>).</li>
+  <li><b>Separate callback vs. async-iterator delivery:</b> Callback handlers (<code>onNotification</code>) run directly with zero internal queue allocation; the bounded ring queue (<code>maxBuffer</code>, <code>onOverflow: 'drop-oldest' | 'error'</code>) buffers events <b>only while an async iterator is actively open</b>.</li>
+  <li><b>Reconnect contract:</b> Re-issues <code>LISTEN</code> for all active channels on reconnect and emits <code>{ kind: 'reconnected' }</code> so callers can re-sync missed state.</li>
+</ul>
+</section>
+
+<section id="pool">
+<h2>12. Connection Pool, PgBouncer &amp; Multi-Host HA</h2>
+<ul>
+  <li><b>Single-realm pool (<code>PgPool</code>):</b> Configurable <code>min</code> (default <code>0</code>), <code>max</code> (default <code>10</code>), <code>idleTimeoutMs</code> (default <code>30_000</code>), <code>maxLifetimeMs</code> (default <code>3_600_000</code> with ±10% jitter), <code>acquireTimeoutMs</code> (default <code>5_000</code>), <code>preparedStatements</code> (tagged union), and <code>resetOnRelease: 'none' | 'discard-all' | 'reset-all'</code>.</li>
+  <li><b>Conflicting option validation (Barrier 1):</b> Rejects illegal combinations at construction with <code>PgConnectionError (1006)</code>: <code>min &gt; max</code>, <code>pgbouncerMode: true</code> paired with <code>preparedStatements.kind === 'lru'</code> or <code>resetOnRelease: 'discard-all'</code>.</li>
+  <li><b>Release hygiene, replenishment &amp; shutdown:</b>
+    <ul>
+      <li>On release, inspects <code>ReadyForQuery</code>: any socket in <code>'T'</code>/<code>'E'</code> runs <code>ROLLBACK</code> (or is destroyed if unhealthy).</li>
+      <li>When <code>maxLifetimeMs</code> retires an idle connection and <code>total &lt; min</code>, schedules an async background connect to replenish back to <code>min</code>.</li>
+      <li><code>acquire({ signal })</code> rejects immediately on abort without leaking a waiter; connection failures propagate cleanly to waiting acquirers; <code>pool.close()</code> stops new acquires, drains active borrows (up to drain timeout), and closes all sockets cleanly.</li>
+    </ul>
+  </li>
+  <li><b>Full libpq 6-mode Multi-Host HA (<code>hosts</code> + <code>targetSessionAttrs</code>):</b>
+    <table>
+      <thead><tr><th><code>targetSessionAttrs</code></th><th>Verification Rule</th></tr></thead>
+      <tbody>
+        <tr><td><code>'any'</code></td><td>Accept first reachable host</td></tr>
+        <tr><td><code>'read-write'</code></td><td>Require <code>default_transaction_read_only === 'off'</code> (from PG 14+ <code>ParameterStatus</code>, else <code>SHOW transaction_read_only</code>)</td></tr>
+        <tr><td><code>'read-only'</code></td><td>Require <code>default_transaction_read_only === 'on'</code></td></tr>
+        <tr><td><code>'primary'</code></td><td>Require <code>in_hot_standby === 'off'</code> (from PG 14+ <code>ParameterStatus</code>, else <code>SELECT pg_is_in_recovery()</code> is <code>false</code>)</td></tr>
+        <tr><td><code>'standby'</code></td><td>Require <code>in_hot_standby === 'on'</code> (or <code>pg_is_in_recovery() === true</code>)</td></tr>
+        <tr><td><code>'prefer-standby'</code></td><td>Pass 1: try all hosts as <code>'standby'</code>; Pass 2 (if none matched): fall back to <code>'any'</code></td></tr>
+      </tbody>
+    </table>
+  </li>
+</ul>
+</section>
+
+<section id="hyperts-subpaths">
+<h2>13. HyperTS Subpaths &amp; <code>hyper-sql</code> Seam</h2>
+
+<h3>13.1 Multi-Realm Support (<code>hyper-pg/realms</code>)</h3>
+<p>Provides pure-data <code>RealmPgConfig</code> (no functions/callbacks/mutable arrays, satisfying <code>threads:freeze-mutable</code>) and <code>PgRealmHandle</code> implementing <code>Symbol.asyncDispose</code> (relying on the Stage 1 compiler prerequisite in §3.3 so imported <code>PgRealmHandle</code> passes <code>realmLocalMake</code>):</p>
+<pre><code>import { build, freeze, realmLocal, serve } from '@hyperts/threads'
+import { PgRealmHandle } from 'hyper-pg/realms'
+import type { RealmPgConfig } from 'hyper-pg/realms'
+
+const cfg = freeze(build((): RealmPgConfig =&gt; ({
+  url: 'postgres://app:secret@127.0.0.1:5432/mydb',
+  max: 4,
+})))
+const db = realmLocal(() =&gt; new PgRealmHandle(cfg))
+
+const server = await serve({ port: 8080, realms: 4 }, async () =&gt; {
+  const res = await db.get().pool().query('SELECT now() AS ts')
+  return new Response(String(res.rows[0]?.get('ts')))
+})
+// On server.close(), each realm calls [Symbol.asyncDispose]() &rarr; pool.close()</code></pre>
+
+<h3>13.2 Dependency Injection (<code>hyper-pg/di</code>)</h3>
+<p>Exports <code>PG_POOL = Symbol.for('hyper-pg:pool')</code>, <code>PgModule.forRoot(config)</code> using <code>useFactory</code>, and <code>ManagedPgLifecycle</code> registered via <code>describeClass(ManagedPgLifecycle, { params: [PG_POOL], provides: [OnApplicationShutdown] })</code> — zero decorators and zero <code>bind&lt;T&gt;</code>.</p>
+
+<h3>13.3 Typed Schema Queries (<code>hyper-pg/schema</code>)</h3>
+<p>Verified against <code>packages/schema/src/engine.ts:152-186, 336-350, 416, 667</code>: <code>@hyperts/schema</code>'s <code>runDecode&lt;T&gt;</code> reads plain objects (not <code>Map</code>), expects decimal <code>string</code> wire values for <code>bigint</code> and ISO <code>string</code> wire values for <code>Date</code>, and requires a <code>TSerde</code> codec for <code>Uint8Array</code> (<code>bytea</code>) or <code>PgInterval</code>. Therefore <code>hyper-pg/schema</code> runs an explicit <code>pgRowToWireObject(fields, values)</code> adapter before calling <code>runDecode&lt;TRow&gt;(program, wire)</code>:</p>
+<ul>
+  <li>Builds a null-prototype plain object from <code>fields</code> + column values, converting decoded <code>bigint</code> &rarr; decimal string, <code>Date</code> &rarr; <code>date.toISOString()</code>, and passing <code>Uint8Array</code> through exported <code>PgBytesSerde</code> (base64/wire <code>TSerde</code>) when used in a schema.</li>
+  <li>Follows the trailing-<code>plan?: PlanOf&lt;TRow&gt;</code> convention so HyperTS compiles the plan at build time (and Node tests can pass an explicit plan). Throws <code>PgSchemaError (6002/6003)</code> with full <code>issues</code> on mismatch or wrong row count in <code>typedOne</code>.</li>
+</ul>
+
+<h3>13.4 Native Driver Seam for <code>@exprtlabs/hyper-sql</code></h3>
+<p>Exposes a minimal <code>PgSqlDriver</code> adapter (<code>queryRows</code>, <code>exec</code>, <code>transaction</code>, <code>prepare</code>) so build-time-typed <code>.sql</code> files from <code>@exprtlabs/hyper-sql</code> execute directly over <code>hyper-pg</code>'s binary extended query protocol.</p>
+</section>
+
+<section id="testing">
+<h2>14. Docker Test Topologies, Benchmarks &amp; Staged Delivery</h2>
+
+<h3>14.1 Docker Test Topologies (<code>test/docker/</code>)</h3>
+<table>
+  <thead><tr><th>Suite</th><th>Container Topology</th><th>What It Proves</th></tr></thead>
+  <tbody>
+    <tr><td><b>Unit &amp; Fuzz</b></td><td>None (in-process)</td><td>Wire v3.0 frame splits (1-byte / random chunks), NUL C-string rejection, max message cap, tail-pinning shrink, multi-host libpq URI scanner, ASN.1 DER X.509 signatureAlgorithm OIDs, SCRAM-SHA-256(-PLUS) + SASLprep RFC vectors, binary+text codecs (<code>numeric</code> ±Infinity, <code>timestamptz</code> ±infinity, inverted <code>timetz</code>, array <code>lbound</code>/<code>[dim]=</code>), identifier quoting</td></tr>
+    <tr><td><b>Standalone + TLS/mTLS + PG17 ALPN</b></td><td>PostgreSQL 17 with plain TCP, Unix socket volume, STARTTLS + mTLS + <code>SCRAM-SHA-256-PLUS</code> + PG17 direct ALPN + MD5 user</td><td>All 5 SSL modes, both SSL negotiation modes + ALPN verification, all auth methods, 1-RTT text miss vs. binary hit Extended Query, LRU cache + <code>RevalidateCachedQuery</code> retry, large concurrent pipelines, transactions + savepoints + handle invalidation + <code>40001</code> retry, <code>CancelRequest</code> via resolved IP, cursors + error recovery, <code>COPY IN</code>/<code>OUT</code> + early break, <code>LISTEN</code>/<code>NOTIFY</code> reconnect</td></tr>
+    <tr><td><b>PgBouncer</b></td><td>PostgreSQL 17 + PgBouncer (<code>pool_mode = transaction</code>)</td><td><code>preparedStatements: { kind: 'unnamed' }</code> under high concurrency with zero prepared-statement leaks</td></tr>
+    <tr><td><b>Primary + Standby HA</b></td><td>PG 17 Primary + Streaming Standby (incl. <code>default_transaction_read_only=on</code> primary test)</td><td>All 6 libpq <code>targetSessionAttrs</code> modes (<code>pg_is_in_recovery</code> vs <code>transaction_read_only</code>, 2-pass <code>prefer-standby</code>) and primary failover</td></tr>
+    <tr><td><b>Multi-Realm &amp; Perf</b></td><td>PG 17 Docker + 4-realm HyperTS binary</td><td>Zero <code>threads:module-state-realm</code> refusals, <code>realmLocal(() =&gt; new PgRealmHandle(cfg))</code> compile &amp; 4-realm <code>serve()</code> load, clean shutdown, idle RSS (<code>F-936</code>), and HyperTS native vs. Node benchmark (<code>F-18</code>)</td></tr>
+  </tbody>
+</table>
+
+<h3>14.2 Staged Delivery &amp; Done Gates</h3>
+<table>
+  <thead><tr><th>Stage</th><th>Target Repo</th><th>Scope</th><th>Done Gate</th></tr></thead>
+  <tbody>
+    <tr><td><span class="tag s1">Stage 1</span></td><td><code>hyperts</code> + <code>hyper-pg</code></td><td><code>@hyperts/sys/crypto</code> (<code>randomBytes</code>) · <code>@hyperts/sys/tls</code> (STARTTLS <code>socket</code>, ALPN + <code>alpnProtocol</code>, <code>getPeerCertificate</code>, mTLS + recoverable errors, <code>rejectUnauthorized</code>, <code>checkServerIdentity</code>, TCP opts) · compiler <code>realmLocalMake</code> upgrade · <code>wire/</code> · <code>errors.ts</code> · <code>config.ts</code></td><td><code>sys/crypto</code> + <code>sys/tls</code> parity tests pass on OpenSSL &amp; mbedTLS; <code>realmLocal</code> cross-module compile test passes; wire &amp; URI fuzz tests pass on Node &amp; HyperTS strict native</td></tr>
+    <tr><td><span class="tag s2">Stage 2</span></td><td><code>hyper-pg</code></td><td><code>auth/</code> (ASN.1 DER + SCRAM-SHA-256/-PLUS + SASLprep + MD5) · <code>types/</code> (full binary + text codecs &amp; array lexer) · <code>PgClient</code> FIFO queue, Extended/Simple Query, safe 1-RTT miss / binary hit LRU cache, concurrent-read <code>pipeline()</code></td><td>Docker PG 17 standalone + TLS + mTLS + PG17 ALPN suite green on Node &amp; native; dual <code>tsc</code> (native + Node) green; native vs. Node benchmark recorded</td></tr>
+    <tr><td><span class="tag s3">Stage 3</span></td><td><code>hyper-pg</code></td><td><code>PgTransaction</code> + savepoints + settle invalidation + <code>40001</code> retry · out-of-band <code>CancelRequest</code> (resolved IP) · <code>PgCursor</code> · <code>PgCopy</code> (IN/OUT) · <code>PgListener</code></td><td>Docker tx/cancel/cursor/COPY/LISTEN suites green on Node &amp; native with backpressure, error-recovery &amp; early-break checks</td></tr>
+    <tr><td><span class="tag s4">Stage 4</span></td><td><code>hyper-pg</code></td><td><code>PgPool</code> (idle shrink, <code>maxLifetimeMs</code> replenishment, tx hygiene, PgBouncer unnamed mode) · 6-mode Multi-Host HA</td><td>Docker PgBouncer + Primary/Standby failover suites green on Node &amp; native</td></tr>
+    <tr><td><span class="tag s4">Stage 5</span></td><td><code>hyper-pg</code> + <code>hyperts</code></td><td><code>./realms</code> · <code>./di</code> · <code>./schema</code> (<code>pgRowToWireObject</code> + <code>PgBytesSerde</code>) · <code>PgSqlDriver</code> seam · <code>API.md</code> examples · <code>hyperts-app</code> skill update</td><td>4-realm <code>serve()</code> load &amp; shutdown test green with zero leaks; docs &amp; skill updated</td></tr>
+  </tbody>
+</table>
+</section>
+
+</main>
+</body>
+</html>
