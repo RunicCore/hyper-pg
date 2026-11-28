@@ -1,0 +1,54 @@
+{
+  "name": "hyper-pg",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Full-featured strict TypeScript PostgreSQL wire v3.0 client for HyperTS and Node.js",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./realms": "./src/realms.ts",
+    "./di": "./src/di.ts",
+    "./schema": "./src/schema.ts"
+  },
+  "imports": {
+    "#net": {
+      "native": "@hyperts/sys/net",
+      "default": "node:net"
+    },
+    "#tls": {
+      "native": "@hyperts/sys/tls",
+      "default": "node:tls"
+    },
+    "#crypto": {
+      "native": "@hyperts/sys/crypto",
+      "default": "node:crypto"
+    },
+    "#url": {
+      "native": "@hyperts/sys/url",
+      "default": "node:url"
+    },
+    "#buffer": {
+      "native": "@hyperts/sys/buffer",
+      "default": "node:buffer"
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
+    "test": "node --test \"test/unit/**/*.test.ts\"",
+    "test:integration": "node --test \"test/integration/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@hyperts/compiler": "file:../hyperts/packages/compiler",
+    "@hyperts/di": "file:../hyperts/packages/di",
+    "@hyperts/schema": "file:../hyperts/packages/schema",
+    "@hyperts/sys": "file:../hyperts/packages/sys",
+    "@hyperts/threads": "file:../hyperts/packages/threads"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "7.1.0-beta"
+  }
+}
