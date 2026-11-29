@@ -222,7 +222,7 @@ describe('PostgreSQL 17 Multi-Host HA (all 6 libpq targetSessionAttrs modes)', (
     const pool = new PgPool({ ...roCreds, targetSessionAttrs: 'primary', max: 2 })
     try {
       const res = await pool.query('SELECT current_user AS u')
-      assert.equal(res.rows[0]?.get('u'), 'pg_ro')
+      assert.equal(res.rows[0]?.get('u'), 'ro_user')
     } finally {
       await pool.close()
     }
