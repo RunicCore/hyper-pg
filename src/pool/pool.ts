@@ -314,10 +314,8 @@ export class PgPool {
           this.registeredNamedOids.set(name, oid)
         }
       }
-      for (let i = 0; i < this.idleEntries.length; i++) {
-        const idleEntry = this.idleEntries[i]
-        if (idleEntry === undefined) continue
-        this.applyRegisteredTypes(idleEntry.client)
+      for (const entry of this.allEntries) {
+        this.applyRegisteredTypes(entry.client)
       }
     } finally {
       borrowed.release()

@@ -1102,4 +1102,31 @@ describe('PgPool configuration, PgBouncer mode, concurrency, hygiene & lifecycle
       await node.close()
     }
   })
+
+  it('registerTypes() propagates resolved OIDs to actively borrowed connections as well as idle ones', async () => {
+    const node = await startMockPgNode({
+      label: 'types-active-node',
+      customTypes: [['my_enum', 43001]],
+    })
+    const pool = new PgPool({
+      host: '127.0.0.1',
+      port: node.port,
+      ssl: { mode: 'disable' },
+      max: 2,
+    })
+
+    try {
+      const borrowed = await pool.acquire()
+      try {
+        assert.equal(borrowed.client.registry.resolveOidByName('my_enum'), undefined)
+        await pool.registerTypes(['my_enum'])
+        assert.equal(borrowed.client.registry.resolveOidByName('my_enum'), 43001)
+      } finally {
+        borrowed.release()
+      }
+    } finally {
+      await pool.close()
+      await node.close()
+    }
+  })
 })

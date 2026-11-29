@@ -52,6 +52,7 @@ interface CopyInBackendState {
 type CopyInNextRace =
   | { readonly kind: 'item'; readonly result: IteratorResult<Uint8Array> }
   | { readonly kind: 'backend_error' }
+  | { readonly kind: 'aborted' }
 
 function isAsyncIterableUint8Array(
   input: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
@@ -219,31 +220,62 @@ export async function copyInOnSession(
   try {
     if (isAsyncIterableUint8Array(chunks)) {
       const iter = chunks[Symbol.asyncIterator]()
-      while (true) {
-        if (backendState.error !== undefined) {
-          break
+      const abortHolder: { listener: (() => void) | undefined } = { listener: undefined }
+      const abortRacePromise: Promise<CopyInNextRace> | undefined =
+        signal !== undefined
+          ? new Promise<CopyInNextRace>((resolve) => {
+              if (signal.aborted) {
+                resolve({ kind: 'aborted' })
+                return
+              }
+              const onAbort = (): void => {
+                resolve({ kind: 'aborted' })
+              }
+              abortHolder.listener = onAbort
+              signal.addEventListener('abort', onAbort, { once: true })
+            })
+          : undefined
+      try {
+        while (true) {
+          if (backendState.error !== undefined) {
+            break
+          }
+          if (signal !== undefined && signal.aborted) {
+            throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
+          }
+          const nextPromise = iter
+            .next()
+            .then((result): CopyInNextRace => ({ kind: 'item', result }))
+          const raced =
+            abortRacePromise !== undefined
+              ? await Promise.race<CopyInNextRace>([
+                  nextPromise,
+                  backendErrorSignal,
+                  abortRacePromise,
+                ])
+              : await Promise.race<CopyInNextRace>([nextPromise, backendErrorSignal])
+          if (raced.kind === 'backend_error') {
+            break
+          }
+          if (raced.kind === 'aborted') {
+            throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
+          }
+          const nextItem = raced.result
+          if (nextItem.done) {
+            break
+          }
+          if (backendState.error !== undefined) {
+            break
+          }
+          if (signal !== undefined && signal.aborted) {
+            throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
+          }
+          await sendChunkWithLimit(session, nextItem.value, chunkLimit, signal, backendState)
         }
-        if (signal !== undefined && signal.aborted) {
-          throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
+      } finally {
+        if (signal !== undefined && abortHolder.listener !== undefined) {
+          signal.removeEventListener('abort', abortHolder.listener)
         }
-        const raced = await Promise.race<CopyInNextRace>([
-          iter.next().then((result): CopyInNextRace => ({ kind: 'item', result })),
-          backendErrorSignal,
-        ])
-        if (raced.kind === 'backend_error') {
-          break
-        }
-        const nextItem = raced.result
-        if (nextItem.done) {
-          break
-        }
-        if (backendState.error !== undefined) {
-          break
-        }
-        if (signal !== undefined && signal.aborted) {
-          throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
-        }
-        await sendChunkWithLimit(session, nextItem.value, chunkLimit, signal, backendState)
       }
     } else {
       for (const chunk of chunks) {

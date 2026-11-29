@@ -18,6 +18,7 @@ import {
   PG_ERR_CACHED_PLAN_INVALIDATED,
   PG_ERR_CLOSED,
   PG_ERR_INT8_OVERFLOW,
+  PG_ERR_MALFORMED_VALUE,
   PG_ERR_QUERY_CANCELED,
   PgConnectionError,
   PgDatabaseError,
@@ -1635,6 +1636,76 @@ describe('PgClient extended query, LRU cache, invalidation retry, FIFO, pipeline
       await closing
       assert.equal(client.isClosed, true)
     } finally {
+      await server.close()
+    }
+  })
+
+  it('preserves pending Close(S) frames after LRU eviction when encodeParam throws PG_ERR_MALFORMED_VALUE (2002)', async () => {
+    const closedStatements: string[] = []
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'C') {
+            closedStatements.push(readCStringAt(msg.payload, 1).value)
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'P') {
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([]),
+                msgRowDescription([{ name: 'v', typeOid: OID_INT4, format: 0 }]),
+              ]),
+            )
+          } else if (msg.tag === 'B') {
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'E') {
+            sock.write(concatChunks([msgDataRow([utf8('1')]), msgCommandComplete('SELECT 1')]))
+          } else if (msg.tag === 'S') {
+            sock.write(msgReadyForQuery('I'))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'lru', max: 1 },
+    })
+
+    try {
+      // Populate cache with _hpg_1, then evict _hpg_1 into pendingCloseStatements
+      await client.query('SELECT 1')
+      await client.query('SELECT 2')
+      assert.deepEqual(closedStatements, [])
+
+      // Failing encodeParam (NUL byte in text param) must throw 2002 without losing pending Close
+      await assert.rejects(
+        () => client.query('SELECT $1', ['bad\0value']),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_MALFORMED_VALUE,
+      )
+      assert.deepEqual(closedStatements, [])
+
+      // Next valid query still flushes the evicted Close('S', '_hpg_1') frame on the wire
+      await client.query('SELECT 3')
+      assert.deepEqual(closedStatements, ['_hpg_1'])
+    } finally {
+      await client.close()
       await server.close()
     }
   })
