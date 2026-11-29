@@ -1,0 +1,188 @@
+// Libpq 6-mode Multi-Host HA selector (targetSessionAttrs) for PgPool.
+// Zero module-level heap state; strict TypeScript compatible with HyperTS and Node 24+.
+
+import { PgClient } from '../client/client.ts'
+import type {
+  PgHostEndpoint,
+  ResolvedClientConfig,
+  TargetSessionAttrs,
+} from '../config.ts'
+import {
+  PG_ERR_NO_MATCHING_HOST,
+  PG_ERR_QUERY_CANCELED,
+  pgConnectionError,
+  pgTimeoutError,
+} from '../errors.ts'
+
+export type HostConnector = (
+  config: ResolvedClientConfig,
+  endpointIndex: number,
+  signal?: AbortSignal,
+) => Promise<PgClient>
+
+function defaultHostConnector(
+  config: ResolvedClientConfig,
+  endpointIndex: number,
+  signal?: AbortSignal,
+): Promise<PgClient> {
+  return PgClient.connect(config, endpointIndex, signal)
+}
+
+function formatEndpoint(ep: PgHostEndpoint): string {
+  return ep.kind === 'tcp' ? `${ep.host}:${ep.port}` : ep.path
+}
+
+function formatEndpointList(hosts: readonly PgHostEndpoint[]): string {
+  let out = ''
+  for (let i = 0; i < hosts.length; i++) {
+    const ep = hosts[i]
+    if (ep === undefined) continue
+    if (out.length > 0) {
+      out += ','
+    }
+    out += formatEndpoint(ep)
+  }
+  return out
+}
+
+async function safeCloseClient(client: PgClient): Promise<void> {
+  try {
+    await client.close()
+  } catch {
+    client.destroy()
+  }
+}
+
+export async function verifySessionAttrs(
+  client: PgClient,
+  required: Exclude<TargetSessionAttrs, 'any' | 'prefer-standby'>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal !== undefined && signal.aborted) {
+    throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Session verification canceled by AbortSignal', 0)
+  }
+
+  switch (required) {
+    case 'read-write': {
+      // Fast path (PG 14+): ParameterStatus('default_transaction_read_only')
+      const param = client.getParameterStatus('default_transaction_read_only')
+      if (param === 'off') return true
+      if (param === 'on') return false
+      const res =
+        signal !== undefined
+          ? await client.query('SHOW transaction_read_only', [], { rowMode: 'array', signal })
+          : await client.query('SHOW transaction_read_only', [], { rowMode: 'array' })
+      return res.rawRows[0]?.[0] === 'off'
+    }
+    case 'read-only': {
+      const param = client.getParameterStatus('default_transaction_read_only')
+      if (param === 'on') return true
+      if (param === 'off') return false
+      const res =
+        signal !== undefined
+          ? await client.query('SHOW transaction_read_only', [], { rowMode: 'array', signal })
+          : await client.query('SHOW transaction_read_only', [], { rowMode: 'array' })
+      return res.rawRows[0]?.[0] === 'on'
+    }
+    case 'primary': {
+      // Fast path (PG 14+): ParameterStatus('in_hot_standby')
+      const param = client.getParameterStatus('in_hot_standby')
+      if (param === 'off') return true
+      if (param === 'on') return false
+      const res =
+        signal !== undefined
+          ? await client.query('SELECT pg_is_in_recovery()', [], { rowMode: 'array', signal })
+          : await client.query('SELECT pg_is_in_recovery()', [], { rowMode: 'array' })
+      return res.rawRows[0]?.[0] === false
+    }
+    case 'standby': {
+      const param = client.getParameterStatus('in_hot_standby')
+      if (param === 'on') return true
+      if (param === 'off') return false
+      const res =
+        signal !== undefined
+          ? await client.query('SELECT pg_is_in_recovery()', [], { rowMode: 'array', signal })
+          : await client.query('SELECT pg_is_in_recovery()', [], { rowMode: 'array' })
+      return res.rawRows[0]?.[0] === true
+    }
+  }
+}
+
+async function tryHostsPass(
+  config: ResolvedClientConfig,
+  required: 'any' | Exclude<TargetSessionAttrs, 'any' | 'prefer-standby'>,
+  connectHost: HostConnector,
+  signal: AbortSignal | undefined,
+  lastErr: { value: Error | undefined },
+): Promise<PgClient | undefined> {
+  for (let i = 0; i < config.hosts.length; i++) {
+    if (signal !== undefined && signal.aborted) {
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
+    }
+
+    let client: PgClient | undefined = undefined
+    try {
+      client = await connectHost(config, i, signal)
+      if (signal !== undefined && signal.aborted) {
+        await safeCloseClient(client)
+        throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
+      }
+      if (required === 'any') {
+        return client
+      }
+      const matched = await verifySessionAttrs(client, required, signal)
+      if (matched) {
+        return client
+      }
+      await safeCloseClient(client)
+    } catch (err) {
+      if (client !== undefined) {
+        await safeCloseClient(client)
+      }
+      if (signal !== undefined && signal.aborted) {
+        throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
+      }
+      lastErr.value = err instanceof Error ? err : new Error(String(err))
+    }
+  }
+  return undefined
+}
+
+export async function connectWithHa(
+  config: ResolvedClientConfig,
+  signal?: AbortSignal,
+  connector?: HostConnector,
+): Promise<PgClient> {
+  if (signal !== undefined && signal.aborted) {
+    throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
+  }
+
+  const connectHost: HostConnector =
+    connector !== undefined ? connector : defaultHostConnector
+  const lastErr: { value: Error | undefined } = { value: undefined }
+  const mode = config.targetSessionAttrs
+
+  if (mode === 'prefer-standby') {
+    const standby = await tryHostsPass(config, 'standby', connectHost, signal, lastErr)
+    if (standby !== undefined) {
+      return standby
+    }
+    const fallback = await tryHostsPass(config, 'any', connectHost, signal, lastErr)
+    if (fallback !== undefined) {
+      return fallback
+    }
+  } else {
+    const matched = await tryHostsPass(config, mode, connectHost, signal, lastErr)
+    if (matched !== undefined) {
+      return matched
+    }
+  }
+
+  const endpoints = formatEndpointList(config.hosts)
+  throw pgConnectionError(
+    PG_ERR_NO_MATCHING_HOST,
+    `No PostgreSQL host matched targetSessionAttrs='${mode}'`,
+    endpoints.length > 0 ? endpoints : undefined,
+    lastErr.value !== undefined ? { cause: lastErr.value } : undefined,
+  )
+}
