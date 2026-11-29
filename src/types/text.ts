@@ -165,9 +165,9 @@ export function decodeFloatText(text: string): number {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Empty float value')
   }
   const lower = asciiLower(s)
-  if (lower === 'nan') return Number.NaN
-  if (lower === 'infinity' || lower === '+infinity') return Number.POSITIVE_INFINITY
-  if (lower === '-infinity') return Number.NEGATIVE_INFINITY
+  if (lower === 'nan') return NaN
+  if (lower === 'infinity' || lower === '+infinity') return Infinity
+  if (lower === '-infinity') return -Infinity
   const n = Number(s)
   if (Number.isNaN(n)) {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Invalid float value: "${text}"`)
@@ -180,8 +180,8 @@ export function encodeFloatText(value: PgParam): string {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected number for float text parameter')
   }
   if (Number.isNaN(value)) return 'NaN'
-  if (value === Number.POSITIVE_INFINITY) return 'Infinity'
-  if (value === Number.NEGATIVE_INFINITY) return '-Infinity'
+  if (value === Infinity) return 'Infinity'
+  if (value === -Infinity) return '-Infinity'
   return String(value)
 }
 
