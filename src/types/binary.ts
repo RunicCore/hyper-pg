@@ -123,12 +123,8 @@ function writeInt64BE(buf: Uint8Array, offset: number, value: bigint): void {
   buf[offset + 7] = Number(v & 0xffn)
 }
 
-function hexCharLower(nibble: number): string {
-  return String.fromCharCode(nibble < 10 ? 48 + nibble : 87 + nibble)
-}
-
-function byteToHexLower(b: number): string {
-  return hexCharLower((b >>> 4) & 0xf) + hexCharLower(b & 0xf)
+function hexByteCode(nibble: number): number {
+  return nibble < 10 ? 48 + nibble : 87 + nibble
 }
 
 export function hexDigitValue(code: number): number {
@@ -515,17 +511,21 @@ export function parseIsoTimestampToPgMicros(
 // bool (16)
 // ---------------------------------------------------------------------------
 
-export function decodeBoolBinary(bytes: Uint8Array): boolean {
-  if (bytes.length !== 1) {
+export function decodeBoolBinaryAt(bytes: Uint8Array, off: number, len: number): boolean {
+  if (len !== 1) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary bool length: ${bytes.length} (expected 1)`,
+      `Invalid binary bool length: ${len} (expected 1)`,
     )
   }
-  const b = bytes[0]
+  const b = bytes[off]
   if (b === 0) return false
   if (b === 1) return true
   throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Invalid binary bool byte: ${String(b)}`)
+}
+
+export function decodeBoolBinary(bytes: Uint8Array): boolean {
+  return decodeBoolBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeBoolBinary(value: PgParam): Uint8Array {
@@ -541,14 +541,18 @@ export function encodeBoolBinary(value: PgParam): Uint8Array {
 // int2 (21), int4 (23), oid (26), int8 (20)
 // ---------------------------------------------------------------------------
 
-export function decodeInt2Binary(bytes: Uint8Array): number {
-  if (bytes.length !== 2) {
+export function decodeInt2BinaryAt(bytes: Uint8Array, off: number, len: number): number {
+  if (len !== 2) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary int2 length: ${bytes.length} (expected 2)`,
+      `Invalid binary int2 length: ${len} (expected 2)`,
     )
   }
-  return readInt16BE(bytes, 0)
+  return readInt16BE(bytes, off)
+}
+
+export function decodeInt2Binary(bytes: Uint8Array): number {
+  return decodeInt2BinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeInt2Binary(value: PgParam): Uint8Array {
@@ -571,14 +575,18 @@ export function encodeInt2Binary(value: PgParam): Uint8Array {
   return out
 }
 
-export function decodeInt4Binary(bytes: Uint8Array): number {
-  if (bytes.length !== 4) {
+export function decodeInt4BinaryAt(bytes: Uint8Array, off: number, len: number): number {
+  if (len !== 4) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary int4 length: ${bytes.length} (expected 4)`,
+      `Invalid binary int4 length: ${len} (expected 4)`,
     )
   }
-  return readInt32BE(bytes, 0)
+  return readInt32BE(bytes, off)
+}
+
+export function decodeInt4Binary(bytes: Uint8Array): number {
+  return decodeInt4BinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeInt4Binary(value: PgParam): Uint8Array {
@@ -601,14 +609,18 @@ export function encodeInt4Binary(value: PgParam): Uint8Array {
   return out
 }
 
-export function decodeOidBinary(bytes: Uint8Array): number {
-  if (bytes.length !== 4) {
+export function decodeOidBinaryAt(bytes: Uint8Array, off: number, len: number): number {
+  if (len !== 4) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary oid length: ${bytes.length} (expected 4)`,
+      `Invalid binary oid length: ${len} (expected 4)`,
     )
   }
-  return readUint32BE(bytes, 0)
+  return readUint32BE(bytes, off)
+}
+
+export function decodeOidBinary(bytes: Uint8Array): number {
+  return decodeOidBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeOidBinary(value: PgParam): Uint8Array {
@@ -631,18 +643,17 @@ export function encodeOidBinary(value: PgParam): Uint8Array {
   return out
 }
 
-export function decodeInt8Binary(bytes: Uint8Array): bigint {
-  if (bytes.length !== 8) {
+function readInt8CheckedAt(bytes: Uint8Array, off: number, len: number): bigint {
+  if (len !== 8) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary int8 length: ${bytes.length} (expected 8)`,
+      `Invalid binary int8 length: ${len} (expected 8)`,
     )
   }
-  return readInt64BE(bytes, 0)
+  return readInt64BE(bytes, off)
 }
 
-export function decodeInt8AsNumberBinary(bytes: Uint8Array): number {
-  const big = decodeInt8Binary(bytes)
+function int8BigIntToSafeNumber(big: bigint): number {
   if (big < MIN_SAFE_INT_BIGINT || big > MAX_SAFE_INT_BIGINT) {
     throw pgProtocolError(
       PG_ERR_INT8_OVERFLOW,
@@ -650,6 +661,24 @@ export function decodeInt8AsNumberBinary(bytes: Uint8Array): number {
     )
   }
   return Number(big)
+}
+
+export function decodeInt8BinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  asNumber: boolean,
+): bigint | number {
+  const big = readInt8CheckedAt(bytes, off, len)
+  return asNumber ? int8BigIntToSafeNumber(big) : big
+}
+
+export function decodeInt8Binary(bytes: Uint8Array): bigint {
+  return readInt8CheckedAt(bytes, 0, bytes.length)
+}
+
+export function decodeInt8AsNumberBinary(bytes: Uint8Array): number {
+  return int8BigIntToSafeNumber(readInt8CheckedAt(bytes, 0, bytes.length))
 }
 
 export function encodeInt8Binary(value: PgParam): Uint8Array {
@@ -676,6 +705,26 @@ export function encodeInt8Binary(value: PgParam): Uint8Array {
 // float4 (700), float8 (701)
 // ---------------------------------------------------------------------------
 
+export function decodeFloat4BinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  scratch8: Uint8Array,
+  view8: DataView,
+): number {
+  if (len !== 4) {
+    throw pgProtocolError(
+      PG_ERR_MALFORMED_VALUE,
+      `Invalid binary float4 length: ${len} (expected 4)`,
+    )
+  }
+  scratch8[0] = bytes[off] ?? 0
+  scratch8[1] = bytes[off + 1] ?? 0
+  scratch8[2] = bytes[off + 2] ?? 0
+  scratch8[3] = bytes[off + 3] ?? 0
+  return view8.getFloat32(0, false)
+}
+
 export function decodeFloat4Binary(bytes: Uint8Array): number {
   if (bytes.length !== 4) {
     throw pgProtocolError(
@@ -683,7 +732,7 @@ export function decodeFloat4Binary(bytes: Uint8Array): number {
       `Invalid binary float4 length: ${bytes.length} (expected 4)`,
     )
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, 4)
   return view.getFloat32(0, false)
 }
 
@@ -697,6 +746,30 @@ export function encodeFloat4Binary(value: PgParam): Uint8Array {
   return out
 }
 
+export function decodeFloat8BinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  scratch8: Uint8Array,
+  view8: DataView,
+): number {
+  if (len !== 8) {
+    throw pgProtocolError(
+      PG_ERR_MALFORMED_VALUE,
+      `Invalid binary float8 length: ${len} (expected 8)`,
+    )
+  }
+  scratch8[0] = bytes[off] ?? 0
+  scratch8[1] = bytes[off + 1] ?? 0
+  scratch8[2] = bytes[off + 2] ?? 0
+  scratch8[3] = bytes[off + 3] ?? 0
+  scratch8[4] = bytes[off + 4] ?? 0
+  scratch8[5] = bytes[off + 5] ?? 0
+  scratch8[6] = bytes[off + 6] ?? 0
+  scratch8[7] = bytes[off + 7] ?? 0
+  return view8.getFloat64(0, false)
+}
+
 export function decodeFloat8Binary(bytes: Uint8Array): number {
   if (bytes.length !== 8) {
     throw pgProtocolError(
@@ -704,7 +777,7 @@ export function decodeFloat8Binary(bytes: Uint8Array): number {
       `Invalid binary float8 length: ${bytes.length} (expected 8)`,
     )
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, 8)
   return view.getFloat64(0, false)
 }
 
@@ -722,22 +795,22 @@ export function encodeFloat8Binary(value: PgParam): Uint8Array {
 // numeric (1700) — PostgreSQL base-10000 wire format
 // ---------------------------------------------------------------------------
 
-export function decodeNumericBinary(bytes: Uint8Array): string {
-  if (bytes.length < 8) {
+export function decodeNumericBinaryAt(bytes: Uint8Array, off: number, len: number): string {
+  if (len < 8) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Truncated binary numeric header: ${bytes.length} bytes`,
+      `Truncated binary numeric header: ${len} bytes`,
     )
   }
-  const ndigits = readUint16BE(bytes, 0)
-  const weight = readInt16BE(bytes, 2)
-  const sign = readUint16BE(bytes, 4)
-  const dscale = readUint16BE(bytes, 6)
+  const ndigits = readUint16BE(bytes, off)
+  const weight = readInt16BE(bytes, off + 2)
+  const sign = readUint16BE(bytes, off + 4)
+  const dscale = readUint16BE(bytes, off + 6)
 
-  if (bytes.length !== 8 + ndigits * 2) {
+  if (len !== 8 + ndigits * 2) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary numeric length: ${bytes.length} (expected ${8 + ndigits * 2})`,
+      `Invalid binary numeric length: ${len} (expected ${8 + ndigits * 2})`,
     )
   }
 
@@ -751,9 +824,10 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Invalid binary numeric dscale: ${dscale}`)
   }
 
+  const digitsOff = off + 8
   // Validate all base-10000 digits first
   for (let i = 0; i < ndigits; i++) {
-    const d = readUint16BE(bytes, 8 + i * 2)
+    const d = readUint16BE(bytes, digitsOff + i * 2)
     if (d > 9999) {
       throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Invalid base-10000 numeric digit: ${d}`)
     }
@@ -764,7 +838,7 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
     intPart = '0'
   } else {
     for (let i = 0; i <= weight; i++) {
-      const d = i < ndigits ? readUint16BE(bytes, 8 + i * 2) : 0
+      const d = i < ndigits ? readUint16BE(bytes, digitsOff + i * 2) : 0
       if (i === 0) {
         intPart += `${d}`
       } else {
@@ -780,7 +854,7 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
     let g = -1
     while (frac.length < dscale) {
       const idx = weight - g
-      const d = idx >= 0 && idx < ndigits ? readUint16BE(bytes, 8 + idx * 2) : 0
+      const d = idx >= 0 && idx < ndigits ? readUint16BE(bytes, digitsOff + idx * 2) : 0
       frac += pad4(d)
       g -= 1
     }
@@ -788,6 +862,10 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
   }
 
   return result
+}
+
+export function decodeNumericBinary(bytes: Uint8Array): string {
+  return decodeNumericBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeNumericBinary(value: PgParam): Uint8Array {
@@ -984,8 +1062,17 @@ export function encodeNumericBinary(value: PgParam): Uint8Array {
 // text / varchar / bpchar / name / char / json
 // ---------------------------------------------------------------------------
 
+export function decodeTextBinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  decoder: Utf8Decoder,
+): string {
+  return decoder.decode(off === 0 && len === bytes.length ? bytes : bytes.subarray(off, off + len))
+}
+
 export function decodeTextBinary(bytes: Uint8Array, decoder: Utf8Decoder): string {
-  return decoder.decode(bytes)
+  return decodeTextBinaryAt(bytes, 0, bytes.length, decoder)
 }
 
 export function encodeTextBinary(value: PgParam): Uint8Array {
@@ -999,8 +1086,12 @@ export function encodeTextBinary(value: PgParam): Uint8Array {
 // bytea (17)
 // ---------------------------------------------------------------------------
 
+export function decodeByteaBinaryAt(bytes: Uint8Array, off: number, len: number): Uint8Array {
+  return bytes.slice(off, off + len)
+}
+
 export function decodeByteaBinary(bytes: Uint8Array): Uint8Array {
-  return bytes.slice()
+  return decodeByteaBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeByteaBinary(value: PgParam): Uint8Array {
@@ -1014,14 +1105,23 @@ export function encodeByteaBinary(value: PgParam): Uint8Array {
 // jsonb (3802)
 // ---------------------------------------------------------------------------
 
-export function decodeJsonbBinary(bytes: Uint8Array, decoder: Utf8Decoder): string {
-  if (bytes.length < 1 || bytes[0] !== 1) {
+export function decodeJsonbBinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  decoder: Utf8Decoder,
+): string {
+  if (len < 1 || bytes[off] !== 1) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary jsonb version byte: ${bytes.length === 0 ? 'empty' : String(bytes[0])}`,
+      `Invalid binary jsonb version byte: ${len === 0 ? 'empty' : String(bytes[off])}`,
     )
   }
-  return decoder.decode(bytes.subarray(1))
+  return decoder.decode(bytes.subarray(off + 1, off + len))
+}
+
+export function decodeJsonbBinary(bytes: Uint8Array, decoder: Utf8Decoder): string {
+  return decodeJsonbBinaryAt(bytes, 0, bytes.length, decoder)
 }
 
 export function encodeJsonbBinary(value: PgParam): Uint8Array {
@@ -1039,21 +1139,43 @@ export function encodeJsonbBinary(value: PgParam): Uint8Array {
 // uuid (2950)
 // ---------------------------------------------------------------------------
 
-export function decodeUuidBinary(bytes: Uint8Array): string {
-  if (bytes.length !== 16) {
+export function createUuidScratch(): Uint8Array {
+  const buf = new Uint8Array(36)
+  buf[8] = 45
+  buf[13] = 45
+  buf[18] = 45
+  buf[23] = 45
+  return buf
+}
+
+export function decodeUuidBinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  scratch36: Uint8Array,
+  decoder: Utf8Decoder,
+): string {
+  if (len !== 16) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary uuid length: ${bytes.length} (expected 16)`,
+      `Invalid binary uuid length: ${len} (expected 16)`,
     )
   }
-  let out = ''
+  let dst = 0
   for (let i = 0; i < 16; i++) {
     if (i === 4 || i === 6 || i === 8 || i === 10) {
-      out += '-'
+      dst += 1
     }
-    out += byteToHexLower(bytes[i] ?? 0)
+    const b = bytes[off + i] ?? 0
+    scratch36[dst] = hexByteCode((b >>> 4) & 0xf)
+    scratch36[dst + 1] = hexByteCode(b & 0xf)
+    dst += 2
   }
-  return out
+  return decoder.decode(scratch36)
+}
+
+export function decodeUuidBinary(bytes: Uint8Array): string {
+  return decodeUuidBinaryAt(bytes, 0, bytes.length, createUuidScratch(), new TextDecoder())
 }
 
 export function encodeUuidBinary(value: PgParam): Uint8Array {
@@ -1143,32 +1265,36 @@ function formatIpv6Rfc5952(bytes: Uint8Array, offset: number): string {
   return out
 }
 
-export function decodeInetBinary(bytes: Uint8Array): string {
-  if (bytes.length < 4) {
-    throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Truncated binary inet/cidr: ${bytes.length} bytes`)
+export function decodeInetBinaryAt(bytes: Uint8Array, off: number, len: number): string {
+  if (len < 4) {
+    throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Truncated binary inet/cidr: ${len} bytes`)
   }
-  const family = bytes[0] ?? 0
-  const bits = bytes[1] ?? 0
-  const isCidr = bytes[2] ?? 0
-  const nb = bytes[3] ?? 0
+  const family = bytes[off] ?? 0
+  const bits = bytes[off + 1] ?? 0
+  const isCidr = bytes[off + 2] ?? 0
+  const nb = bytes[off + 3] ?? 0
 
   if (family === PGSQL_AF_INET) {
-    if (nb !== 4 || bytes.length !== 8 || bits > 32) {
+    if (nb !== 4 || len !== 8 || bits > 32) {
       throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Malformed binary IPv4 inet/cidr value')
     }
-    const ip = `${bytes[4] ?? 0}.${bytes[5] ?? 0}.${bytes[6] ?? 0}.${bytes[7] ?? 0}`
+    const ip = `${bytes[off + 4] ?? 0}.${bytes[off + 5] ?? 0}.${bytes[off + 6] ?? 0}.${bytes[off + 7] ?? 0}`
     return isCidr !== 0 || bits < 32 ? `${ip}/${bits}` : ip
   }
 
   if (family === PGSQL_AF_INET6) {
-    if (nb !== 16 || bytes.length !== 20 || bits > 128) {
+    if (nb !== 16 || len !== 20 || bits > 128) {
       throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Malformed binary IPv6 inet/cidr value')
     }
-    const ip = formatIpv6Rfc5952(bytes, 4)
+    const ip = formatIpv6Rfc5952(bytes, off + 4)
     return isCidr !== 0 || bits < 128 ? `${ip}/${bits}` : ip
   }
 
   throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Unsupported inet/cidr address family: ${family}`)
+}
+
+export function decodeInetBinary(bytes: Uint8Array): string {
+  return decodeInetBinaryAt(bytes, 0, bytes.length)
 }
 
 function parseIpv4Bytes(ip: string): Uint8Array {
@@ -1308,18 +1434,22 @@ export function encodeInetBinary(value: PgParam, isCidr: boolean): Uint8Array {
 // date (1082)
 // ---------------------------------------------------------------------------
 
-export function decodeDateBinary(bytes: Uint8Array): string {
-  if (bytes.length !== 4) {
+export function decodeDateBinaryAt(bytes: Uint8Array, off: number, len: number): string {
+  if (len !== 4) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary date length: ${bytes.length} (expected 4)`,
+      `Invalid binary date length: ${len} (expected 4)`,
     )
   }
-  const pgDays = readInt32BE(bytes, 0)
+  const pgDays = readInt32BE(bytes, off)
   if (pgDays === INT32_MAX) return 'infinity'
   if (pgDays === INT32_MIN) return '-infinity'
   const civil = civilFromDays(pgDays + PG_EPOCH_UNIX_DAYS)
   return `${formatYear(civil.year)}-${pad2(civil.month)}-${pad2(civil.day)}`
+}
+
+export function decodeDateBinary(bytes: Uint8Array): string {
+  return decodeDateBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeDateBinary(value: PgParam): Uint8Array {
@@ -1357,18 +1487,22 @@ export function encodeDateBinary(value: PgParam): Uint8Array {
 // time (1083)
 // ---------------------------------------------------------------------------
 
-export function decodeTimeBinary(bytes: Uint8Array): string {
-  if (bytes.length !== 8) {
+export function decodeTimeBinaryAt(bytes: Uint8Array, off: number, len: number): string {
+  if (len !== 8) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary time length: ${bytes.length} (expected 8)`,
+      `Invalid binary time length: ${len} (expected 8)`,
     )
   }
-  const us = readInt64BE(bytes, 0)
+  const us = readInt64BE(bytes, off)
   if (us < 0n || us > US_PER_DAY) {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Binary time microseconds out of range: ${us.toString()}`)
   }
   return formatTimeOfDayUs(us)
+}
+
+export function decodeTimeBinary(bytes: Uint8Array): string {
+  return decodeTimeBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeTimeBinary(value: PgParam): Uint8Array {
@@ -1389,21 +1523,21 @@ export function encodeTimeBinary(value: PgParam): Uint8Array {
 // timetz (1266) — PostgreSQL stores West-positive timezone offset seconds
 // ---------------------------------------------------------------------------
 
-export function decodeTimetzBinary(bytes: Uint8Array): string {
-  if (bytes.length !== 12) {
+export function decodeTimetzBinaryAt(bytes: Uint8Array, off: number, len: number): string {
+  if (len !== 12) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary timetz length: ${bytes.length} (expected 12)`,
+      `Invalid binary timetz length: ${len} (expected 12)`,
     )
   }
-  const us = readInt64BE(bytes, 0)
+  const us = readInt64BE(bytes, off)
   if (us < 0n || us > US_PER_DAY) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
       `Binary timetz microseconds out of range: ${us.toString()}`,
     )
   }
-  const westSec = readInt32BE(bytes, 8)
+  const westSec = readInt32BE(bytes, off + 8)
   // Invert PostgreSQL West-positive sign to ISO 8601 East-positive sign
   const eastSec = -westSec
   const sign = eastSec >= 0 ? '+' : '-'
@@ -1413,6 +1547,10 @@ export function decodeTimetzBinary(bytes: Uint8Array): string {
   const ss = abs % 60
   const tz = ss === 0 ? `${sign}${pad2(hh)}:${pad2(mm)}` : `${sign}${pad2(hh)}:${pad2(mm)}:${pad2(ss)}`
   return `${formatTimeOfDayUs(us)}${tz}`
+}
+
+export function decodeTimetzBinary(bytes: Uint8Array): string {
+  return decodeTimetzBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeTimetzBinary(value: PgParam): Uint8Array {
@@ -1436,14 +1574,14 @@ export function encodeTimetzBinary(value: PgParam): Uint8Array {
 // timestamp (1114)
 // ---------------------------------------------------------------------------
 
-export function decodeTimestampBinary(bytes: Uint8Array): string {
-  if (bytes.length !== 8) {
+export function decodeTimestampBinaryAt(bytes: Uint8Array, off: number, len: number): string {
+  if (len !== 8) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary timestamp length: ${bytes.length} (expected 8)`,
+      `Invalid binary timestamp length: ${len} (expected 8)`,
     )
   }
-  const pgUs = readInt64BE(bytes, 0)
+  const pgUs = readInt64BE(bytes, off)
   if (pgUs === INT64_MAX) return 'infinity'
   if (pgUs === INT64_MIN) return '-infinity'
 
@@ -1455,6 +1593,10 @@ export function decodeTimestampBinary(bytes: Uint8Array): string {
   }
   const civil = civilFromDays(Number(pgDaysBig) + PG_EPOCH_UNIX_DAYS)
   return `${formatYear(civil.year)}-${pad2(civil.month)}-${pad2(civil.day)}T${formatTimeOfDayUs(remUs)}`
+}
+
+export function decodeTimestampBinary(bytes: Uint8Array): string {
+  return decodeTimestampBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeTimestampBinary(value: PgParam): Uint8Array {
@@ -1513,18 +1655,27 @@ export function pgMicrosToTimestamptzValue(
   return new Date(Number(ms))
 }
 
+export function decodeTimestamptzBinaryAt(
+  bytes: Uint8Array,
+  off: number,
+  len: number,
+  mode: TimestamptzMode = 'date',
+): PgTimestampValue {
+  if (len !== 8) {
+    throw pgProtocolError(
+      PG_ERR_MALFORMED_VALUE,
+      `Invalid binary timestamptz length: ${len} (expected 8)`,
+    )
+  }
+  const pgUs = readInt64BE(bytes, off)
+  return pgMicrosToTimestamptzValue(pgUs, mode)
+}
+
 export function decodeTimestamptzBinary(
   bytes: Uint8Array,
   mode: TimestamptzMode = 'date',
 ): PgTimestampValue {
-  if (bytes.length !== 8) {
-    throw pgProtocolError(
-      PG_ERR_MALFORMED_VALUE,
-      `Invalid binary timestamptz length: ${bytes.length} (expected 8)`,
-    )
-  }
-  const pgUs = readInt64BE(bytes, 0)
-  return pgMicrosToTimestamptzValue(pgUs, mode)
+  return decodeTimestamptzBinaryAt(bytes, 0, bytes.length, mode)
 }
 
 export function encodeTimestamptzBinary(value: PgParam): Uint8Array {
@@ -1568,17 +1719,21 @@ export function encodeTimestamptzBinary(value: PgParam): Uint8Array {
 // interval (1186)
 // ---------------------------------------------------------------------------
 
-export function decodeIntervalBinary(bytes: Uint8Array): PgInterval {
-  if (bytes.length !== 16) {
+export function decodeIntervalBinaryAt(bytes: Uint8Array, off: number, len: number): PgInterval {
+  if (len !== 16) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
-      `Invalid binary interval length: ${bytes.length} (expected 16)`,
+      `Invalid binary interval length: ${len} (expected 16)`,
     )
   }
-  const microseconds = readInt64BE(bytes, 0)
-  const days = readInt32BE(bytes, 8)
-  const months = readInt32BE(bytes, 12)
+  const microseconds = readInt64BE(bytes, off)
+  const days = readInt32BE(bytes, off + 8)
+  const months = readInt32BE(bytes, off + 12)
   return { months, days, microseconds }
+}
+
+export function decodeIntervalBinary(bytes: Uint8Array): PgInterval {
+  return decodeIntervalBinaryAt(bytes, 0, bytes.length)
 }
 
 export function encodeIntervalBinary(value: PgParam): Uint8Array {

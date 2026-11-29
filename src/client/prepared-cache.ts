@@ -2,7 +2,7 @@
 // Zero module-level heap state.
 
 import type { PreparedStatementsConfig } from '../config.ts'
-import type { TypeRegistry } from '../types/registry.ts'
+import type { TypeCodec, TypeRegistry } from '../types/registry.ts'
 import type { PgFieldDescription, PgFormatCode } from '../wire/messages.ts'
 
 export interface CachedStatement {
@@ -11,7 +11,9 @@ export interface CachedStatement {
   readonly paramKey: string
   readonly paramOids: readonly number[]
   readonly fields: readonly PgFieldDescription[]
-  readonly resultFormats: readonly PgFormatCode[]
+  resultFormats: readonly PgFormatCode[]
+  columnCodecs: readonly (TypeCodec | undefined)[]
+  registryVersion: number
 }
 
 export function buildStatementCacheKey(sql: string, inferredOids: readonly number[]): string {
@@ -29,6 +31,17 @@ export function computeResultFormats(
     formats.push(registry.hasBinaryDecoder(field.typeOid) ? 1 : 0)
   }
   return formats
+}
+
+export function refreshCachedStatementCodecs(
+  entry: CachedStatement,
+  registry: TypeRegistry,
+): void {
+  if (entry.registryVersion !== registry.version) {
+    entry.resultFormats = computeResultFormats(entry.fields, registry)
+    entry.columnCodecs = registry.resolveColumnCodecs(entry.fields)
+    entry.registryVersion = registry.version
+  }
 }
 
 export class PreparedStatementCache {

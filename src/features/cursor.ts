@@ -2,6 +2,7 @@
 // Zero module-level heap state; strict HyperTS & Node 24+ compatible.
 
 import { parseCommandCompleteTag } from '../client/client.ts'
+import { decodeDataRowColumns } from '../client/row-decoder.ts'
 import type {
   PgExclusiveSession,
   PgRow,
@@ -18,6 +19,7 @@ import {
   pgProtocolError,
   pgTimeoutError,
 } from '../errors.ts'
+import type { TypeCodec } from '../types/registry.ts'
 import type { PgParam, PgValue } from '../types/values.ts'
 import {
   encodeBind,
@@ -65,6 +67,7 @@ export class PgCursor {
   private portalName = ''
   private fields: readonly PgFieldDescription[] = []
   private textFormats: readonly PgFormatCode[] = []
+  private columnCodecs: readonly (TypeCodec | undefined)[] = []
   private opened = false
   private exhausted = false
   private closed = false
@@ -166,12 +169,14 @@ export class PgCursor {
             fmts.push(0)
           }
           this.textFormats = fmts
+          this.columnCodecs = this.session.registry.resolveColumnCodecs(msg.fields)
           gotDescribe = true
           break
         }
         case 'NoData':
           this.fields = []
           this.textFormats = []
+          this.columnCodecs = []
           gotDescribe = true
           break
         case 'ErrorResponse': {
@@ -341,34 +346,16 @@ export class PgCursor {
     rows: PgRow[],
     rawRows: (readonly PgValue[])[],
   ): void {
-    const colCount = this.fields.length
-    const decoded: PgValue[] = []
-    const rowMap =
-      this.rowMode === 'map' || this.rowMode === 'both'
-        ? new Map<string, PgValue>()
-        : undefined
-
-    for (let i = 0; i < colCount; i++) {
-      const field = this.fields[i]
-      if (field === undefined) continue
-      const colBytes = i < columns.length ? (columns[i] ?? null) : null
-      const fmt: PgFormatCode =
-        i < this.textFormats.length ? (this.textFormats[i] ?? 0) : field.format
-      const val = this.session.registry.decodeColumn(field.typeOid, fmt, colBytes)
-      if (this.rowMode === 'array' || this.rowMode === 'both') {
-        decoded.push(val)
-      }
-      if (rowMap !== undefined) {
-        rowMap.set(field.name, val)
-      }
-    }
-
-    if (this.rowMode === 'array' || this.rowMode === 'both') {
-      rawRows.push(decoded)
-    }
-    if (rowMap !== undefined) {
-      rows.push(rowMap)
-    }
+    decodeDataRowColumns(
+      columns,
+      this.session.registry,
+      this.fields,
+      this.textFormats,
+      this.columnCodecs,
+      this.rowMode,
+      rows,
+      rawRows,
+    )
   }
 
   private async closePortalAndSync(): Promise<void> {

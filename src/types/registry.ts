@@ -7,28 +7,49 @@ import { PG_ERR_MALFORMED_VALUE, pgProtocolError } from '../errors.ts'
 import type { Utf8Decoder } from '../errors.ts'
 import { validateNoNul } from '../ident.ts'
 import { formatTextArray, parseTextArray } from './array-lexer.ts'
+import type { PgFieldDescription } from '../wire/messages.ts'
 import {
+  createUuidScratch,
   decodeArrayBinary,
   decodeBoolBinary,
+  decodeBoolBinaryAt,
   decodeByteaBinary,
+  decodeByteaBinaryAt,
   decodeDateBinary,
+  decodeDateBinaryAt,
   decodeFloat4Binary,
+  decodeFloat4BinaryAt,
   decodeFloat8Binary,
+  decodeFloat8BinaryAt,
   decodeInetBinary,
+  decodeInetBinaryAt,
   decodeInt2Binary,
+  decodeInt2BinaryAt,
   decodeInt4Binary,
+  decodeInt4BinaryAt,
   decodeInt8AsNumberBinary,
   decodeInt8Binary,
+  decodeInt8BinaryAt,
   decodeIntervalBinary,
+  decodeIntervalBinaryAt,
   decodeJsonbBinary,
+  decodeJsonbBinaryAt,
   decodeNumericBinary,
+  decodeNumericBinaryAt,
   decodeOidBinary,
+  decodeOidBinaryAt,
   decodeTextBinary,
+  decodeTextBinaryAt,
   decodeTimeBinary,
+  decodeTimeBinaryAt,
   decodeTimestampBinary,
+  decodeTimestampBinaryAt,
   decodeTimestamptzBinary,
+  decodeTimestamptzBinaryAt,
   decodeTimetzBinary,
+  decodeTimetzBinaryAt,
   decodeUuidBinary,
+  decodeUuidBinaryAt,
   encodeArrayBinary,
   encodeBoolBinary,
   encodeByteaBinary,
@@ -202,10 +223,15 @@ function encodeTimestamptzText(value: PgParam): string {
 
 export class TypeRegistry {
   private readonly codecs = new Map<number, TypeCodec>()
+  private readonly customOids = new Set<number>()
   private readonly nameToOid = new Map<string, number>()
   private readonly textDecoder: Utf8Decoder = new TextDecoder()
+  private readonly uuidScratch: Uint8Array = createUuidScratch()
+  private readonly floatScratch: Uint8Array = new Uint8Array(8)
+  private readonly floatView: DataView = new DataView(this.floatScratch.buffer)
   private readonly int8AsNumber: boolean
   private readonly timestamptzMode: TimestamptzMode
+  private _version = 0
 
   constructor(options?: TypeRegistryOptions) {
     this.int8AsNumber = options?.int8AsNumber ?? false
@@ -213,8 +239,14 @@ export class TypeRegistry {
     this.registerBuiltins()
   }
 
+  get version(): number {
+    return this._version
+  }
+
   register(codec: TypeCodec): void {
     this.codecs.set(codec.oid, codec)
+    this.customOids.add(codec.oid)
+    this._version += 1
   }
 
   registerNamedOid(name: string, oid: number): void {
@@ -239,26 +271,99 @@ export class TypeRegistry {
     return codec !== undefined && codec.encodeBinary !== undefined
   }
 
-  decodeColumn(oid: number, format: 0 | 1, bytes: Uint8Array | null): PgValue {
-    if (bytes === null) {
-      return null
+  resolveColumnCodecs(fields: readonly PgFieldDescription[]): readonly (TypeCodec | undefined)[] {
+    const resolved: (TypeCodec | undefined)[] = []
+    for (let i = 0; i < fields.length; i++) {
+      const field = fields[i]
+      resolved.push(field !== undefined ? this.codecs.get(field.typeOid) : undefined)
     }
-    const codec = this.codecs.get(oid)
+    return resolved
+  }
+
+  decodeCellInPlace(
+    oid: number,
+    format: 0 | 1,
+    fallbackCodec: TypeCodec | undefined,
+    buf: Uint8Array,
+    off: number,
+    len: number,
+  ): PgValue {
     if (format === 1) {
-      if (codec === undefined || codec.decodeBinary === undefined) {
+      const isCustom = this.customOids.has(oid)
+      if (!isCustom) {
+        switch (oid) {
+          case OID_BOOL:
+            return decodeBoolBinaryAt(buf, off, len)
+          case OID_INT2:
+            return decodeInt2BinaryAt(buf, off, len)
+          case OID_INT4:
+            return decodeInt4BinaryAt(buf, off, len)
+          case OID_OID:
+            return decodeOidBinaryAt(buf, off, len)
+          case OID_INT8:
+            return decodeInt8BinaryAt(buf, off, len, this.int8AsNumber)
+          case OID_FLOAT4:
+            return decodeFloat4BinaryAt(buf, off, len, this.floatScratch, this.floatView)
+          case OID_FLOAT8:
+            return decodeFloat8BinaryAt(buf, off, len, this.floatScratch, this.floatView)
+          case OID_NUMERIC:
+            return decodeNumericBinaryAt(buf, off, len)
+          case OID_CHAR:
+          case OID_NAME:
+          case OID_TEXT:
+          case OID_BPCHAR:
+          case OID_VARCHAR:
+          case OID_JSON:
+            return decodeTextBinaryAt(buf, off, len, this.textDecoder)
+          case OID_JSONB:
+            return decodeJsonbBinaryAt(buf, off, len, this.textDecoder)
+          case OID_UUID:
+            return decodeUuidBinaryAt(buf, off, len, this.uuidScratch, this.textDecoder)
+          case OID_BYTEA:
+            return decodeByteaBinaryAt(buf, off, len)
+          case OID_DATE:
+            return decodeDateBinaryAt(buf, off, len)
+          case OID_TIME:
+            return decodeTimeBinaryAt(buf, off, len)
+          case OID_TIMETZ:
+            return decodeTimetzBinaryAt(buf, off, len)
+          case OID_TIMESTAMP:
+            return decodeTimestampBinaryAt(buf, off, len)
+          case OID_TIMESTAMPTZ:
+            return decodeTimestamptzBinaryAt(buf, off, len, this.timestamptzMode)
+          case OID_INTERVAL:
+            return decodeIntervalBinaryAt(buf, off, len)
+          case OID_INET:
+          case OID_CIDR:
+            return decodeInetBinaryAt(buf, off, len)
+          default:
+            break
+        }
+      }
+      if (fallbackCodec === undefined || fallbackCodec.decodeBinary === undefined) {
         throw pgProtocolError(
           PG_ERR_MALFORMED_VALUE,
           `No binary decoder registered for PostgreSQL OID ${oid}`,
         )
       }
-      return codec.decodeBinary(bytes, this.textDecoder)
+      const slice = isCustom
+        ? buf.slice(off, off + len)
+        : off === 0 && len === buf.length
+          ? buf
+          : buf.subarray(off, off + len)
+      return fallbackCodec.decodeBinary(slice, this.textDecoder)
     }
-    const text = this.textDecoder.decode(bytes)
-    if (codec === undefined) {
-      // Unknown extension/enum/domain OIDs fall back cleanly to raw UTF-8 text
-      return text
+    const text = this.textDecoder.decode(
+      off === 0 && len === buf.length ? buf : buf.subarray(off, off + len),
+    )
+    return fallbackCodec !== undefined ? fallbackCodec.decodeText(text) : text
+  }
+
+  decodeColumn(oid: number, format: 0 | 1, bytes: Uint8Array | null): PgValue {
+    if (bytes === null) {
+      return null
     }
-    return codec.decodeText(text)
+    return this.decodeCellInPlace(oid, format, this.codecs.get(oid), bytes, 0, bytes.length)
   }
 
   inferParamOid(param: PgParam): number {
@@ -346,12 +451,16 @@ export class TypeRegistry {
     })
   }
 
+  private registerBuiltin(codec: TypeCodec): void {
+    this.codecs.set(codec.oid, codec)
+  }
+
   private registerBuiltins(): void {
     const tzMode = this.timestamptzMode
     const int8AsNum = this.int8AsNumber
 
     // bool
-    this.register({
+    this.registerBuiltin({
       oid: OID_BOOL,
       decodeText: decodeBoolText,
       decodeBinary: decodeBoolBinary,
@@ -361,7 +470,7 @@ export class TypeRegistry {
     this.registerNamedOid('bool', OID_BOOL)
 
     // bytea
-    this.register({
+    this.registerBuiltin({
       oid: OID_BYTEA,
       decodeText: decodeByteaText,
       decodeBinary: decodeByteaBinary,
@@ -375,7 +484,7 @@ export class TypeRegistry {
     for (let i = 0; i < textLikeOids.length; i++) {
       const oid = textLikeOids[i]
       if (oid === undefined) continue
-      this.register({
+      this.registerBuiltin({
         oid,
         decodeText: decodeTextPass,
         decodeBinary: decodeTextBinary,
@@ -390,7 +499,7 @@ export class TypeRegistry {
     this.registerNamedOid('varchar', OID_VARCHAR)
 
     // int2, int4, oid, int8
-    this.register({
+    this.registerBuiltin({
       oid: OID_INT2,
       decodeText: decodeInt2Text,
       decodeBinary: decodeInt2Binary,
@@ -399,7 +508,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('int2', OID_INT2)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_INT4,
       decodeText: decodeInt4Text,
       decodeBinary: decodeInt4Binary,
@@ -408,7 +517,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('int4', OID_INT4)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_OID,
       decodeText: decodeOidText,
       decodeBinary: decodeOidBinary,
@@ -417,7 +526,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('oid', OID_OID)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_INT8,
       decodeText: int8AsNum ? decodeInt8AsNumberText : decodeInt8Text,
       decodeBinary: int8AsNum ? decodeInt8AsNumberBinary : decodeInt8Binary,
@@ -427,7 +536,7 @@ export class TypeRegistry {
     this.registerNamedOid('int8', OID_INT8)
 
     // float4, float8
-    this.register({
+    this.registerBuiltin({
       oid: OID_FLOAT4,
       decodeText: decodeFloatText,
       decodeBinary: decodeFloat4Binary,
@@ -436,7 +545,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('float4', OID_FLOAT4)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_FLOAT8,
       decodeText: decodeFloatText,
       decodeBinary: decodeFloat8Binary,
@@ -446,7 +555,7 @@ export class TypeRegistry {
     this.registerNamedOid('float8', OID_FLOAT8)
 
     // numeric
-    this.register({
+    this.registerBuiltin({
       oid: OID_NUMERIC,
       decodeText: decodeNumericText,
       decodeBinary: decodeNumericBinary,
@@ -456,7 +565,7 @@ export class TypeRegistry {
     this.registerNamedOid('numeric', OID_NUMERIC)
 
     // uuid
-    this.register({
+    this.registerBuiltin({
       oid: OID_UUID,
       decodeText: decodeTextPass,
       decodeBinary: decodeUuidBinary,
@@ -466,7 +575,7 @@ export class TypeRegistry {
     this.registerNamedOid('uuid', OID_UUID)
 
     // inet, cidr
-    this.register({
+    this.registerBuiltin({
       oid: OID_INET,
       decodeText: decodeTextPass,
       decodeBinary: decodeInetBinary,
@@ -475,7 +584,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('inet', OID_INET)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_CIDR,
       decodeText: decodeTextPass,
       decodeBinary: decodeInetBinary,
@@ -485,7 +594,7 @@ export class TypeRegistry {
     this.registerNamedOid('cidr', OID_CIDR)
 
     // json, jsonb
-    this.register({
+    this.registerBuiltin({
       oid: OID_JSON,
       decodeText: decodeTextPass,
       decodeBinary: decodeTextBinary,
@@ -494,7 +603,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('json', OID_JSON)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_JSONB,
       decodeText: decodeTextPass,
       decodeBinary: decodeJsonbBinary,
@@ -504,7 +613,7 @@ export class TypeRegistry {
     this.registerNamedOid('jsonb', OID_JSONB)
 
     // date, time, timetz, timestamp, timestamptz, interval
-    this.register({
+    this.registerBuiltin({
       oid: OID_DATE,
       decodeText: decodeTextPass,
       decodeBinary: decodeDateBinary,
@@ -513,7 +622,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('date', OID_DATE)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_TIME,
       decodeText: decodeTextPass,
       decodeBinary: decodeTimeBinary,
@@ -522,7 +631,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('time', OID_TIME)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_TIMETZ,
       decodeText: decodeTextPass,
       decodeBinary: decodeTimetzBinary,
@@ -531,7 +640,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('timetz', OID_TIMETZ)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_TIMESTAMP,
       decodeText: decodeTextPass,
       decodeBinary: decodeTimestampBinary,
@@ -540,7 +649,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('timestamp', OID_TIMESTAMP)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_TIMESTAMPTZ,
       decodeText: (text: string) => decodeTimestamptzText(text, tzMode),
       decodeBinary: (bytes: Uint8Array) => decodeTimestamptzBinary(bytes, tzMode),
@@ -549,7 +658,7 @@ export class TypeRegistry {
     })
     this.registerNamedOid('timestamptz', OID_TIMESTAMPTZ)
 
-    this.register({
+    this.registerBuiltin({
       oid: OID_INTERVAL,
       decodeText: decodeIntervalText,
       decodeBinary: decodeIntervalBinary,
