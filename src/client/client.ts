@@ -65,6 +65,7 @@ import {
   type CachedStatement,
 } from './prepared-cache.ts'
 import type {
+  AcquiredExclusiveSession,
   ErrorListener,
   NoticeListener,
   NotificationListener,
@@ -163,6 +164,130 @@ function toPgError(err: unknown, fallbackCode: number, fallbackPrefix: string): 
   return pgConnectionError(fallbackCode, `${fallbackPrefix}: ${cause.message}`, undefined, {
     cause,
   })
+}
+
+class ClientExclusiveSession implements PgExclusiveSession {
+  private readonly getTxStatus: () => PgTxStatus
+  readonly registry: TypeRegistry
+  readonly config: ResolvedClientConfig
+  private readonly queryFn: (
+    sql: string,
+    params?: readonly PgParam[],
+    opts?: QueryOptions,
+  ) => Promise<QueryResult>
+  private readonly simpleFn: (
+    sql: string,
+    opts?: QueryOptions,
+  ) => Promise<readonly SimpleQueryResult[]>
+  private readonly pipelineFn: (
+    items: readonly PipelineItem[],
+    opts?: QueryOptions,
+  ) => Promise<readonly PipelineItemResult[]>
+  private readonly writeFramesFn: (chunks: readonly Uint8Array[]) => Promise<void>
+  private readonly readNextMessageFn: (signal?: AbortSignal) => Promise<BackendMessage>
+  private readonly pauseReadingFn: () => void
+  private readonly resumeReadingFn: () => void
+  private readonly nextPortalNameFn: () => string
+  private readonly nextSavepointNameFn: () => string
+  private readonly sendCancelRequestFn: () => Promise<void>
+  private readonly destroyFn: (err?: Error) => void
+
+  constructor(
+    getTxStatus: () => PgTxStatus,
+    registry: TypeRegistry,
+    config: ResolvedClientConfig,
+    queryFn: (
+      sql: string,
+      params?: readonly PgParam[],
+      opts?: QueryOptions,
+    ) => Promise<QueryResult>,
+    simpleFn: (
+      sql: string,
+      opts?: QueryOptions,
+    ) => Promise<readonly SimpleQueryResult[]>,
+    pipelineFn: (
+      items: readonly PipelineItem[],
+      opts?: QueryOptions,
+    ) => Promise<readonly PipelineItemResult[]>,
+    writeFramesFn: (chunks: readonly Uint8Array[]) => Promise<void>,
+    readNextMessageFn: (signal?: AbortSignal) => Promise<BackendMessage>,
+    pauseReadingFn: () => void,
+    resumeReadingFn: () => void,
+    nextPortalNameFn: () => string,
+    nextSavepointNameFn: () => string,
+    sendCancelRequestFn: () => Promise<void>,
+    destroyFn: (err?: Error) => void,
+  ) {
+    this.getTxStatus = getTxStatus
+    this.registry = registry
+    this.config = config
+    this.queryFn = queryFn
+    this.simpleFn = simpleFn
+    this.pipelineFn = pipelineFn
+    this.writeFramesFn = writeFramesFn
+    this.readNextMessageFn = readNextMessageFn
+    this.pauseReadingFn = pauseReadingFn
+    this.resumeReadingFn = resumeReadingFn
+    this.nextPortalNameFn = nextPortalNameFn
+    this.nextSavepointNameFn = nextSavepointNameFn
+    this.sendCancelRequestFn = sendCancelRequestFn
+    this.destroyFn = destroyFn
+  }
+
+  get txStatus(): PgTxStatus {
+    return this.getTxStatus()
+  }
+
+  query(
+    sql: string,
+    params?: readonly PgParam[],
+    opts?: QueryOptions,
+  ): Promise<QueryResult> {
+    return this.queryFn(sql, params, opts)
+  }
+
+  simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
+    return this.simpleFn(sql, opts)
+  }
+
+  pipeline(
+    items: readonly PipelineItem[],
+    opts?: QueryOptions,
+  ): Promise<readonly PipelineItemResult[]> {
+    return this.pipelineFn(items, opts)
+  }
+
+  writeFrames(chunks: readonly Uint8Array[]): Promise<void> {
+    return this.writeFramesFn(chunks)
+  }
+
+  readNextMessage(signal?: AbortSignal): Promise<BackendMessage> {
+    return this.readNextMessageFn(signal)
+  }
+
+  pauseReading(): void {
+    this.pauseReadingFn()
+  }
+
+  resumeReading(): void {
+    this.resumeReadingFn()
+  }
+
+  nextPortalName(): string {
+    return this.nextPortalNameFn()
+  }
+
+  nextSavepointName(): string {
+    return this.nextSavepointNameFn()
+  }
+
+  sendCancelRequest(): Promise<void> {
+    return this.sendCancelRequestFn()
+  }
+
+  destroy(err?: Error): void {
+    this.destroyFn(err)
+  }
 }
 
 export class PgClient {
@@ -523,58 +648,71 @@ export class PgClient {
     }
   }
 
-  query(
+  async query(
     sql: string,
     params?: readonly PgParam[],
     opts?: QueryOptions,
   ): Promise<QueryResult> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
-      return Promise.reject(
-        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0),
-      )
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
     }
-    return this.runQueued(() => this.executeQueryDirect(sql, params ?? [], opts))
+    const release = await this.acquireQueueTurn()
+    try {
+      return await this.executeQueryDirect(sql, params ?? [], opts)
+    } finally {
+      release()
+    }
   }
 
-  simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
+  async simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
-      return Promise.reject(
-        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0),
-      )
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
     }
-    return this.runQueued(() => this.executeSimpleDirect(sql, opts))
+    const release = await this.acquireQueueTurn()
+    try {
+      return await this.executeSimpleDirect(sql, opts)
+    } finally {
+      release()
+    }
   }
 
-  pipeline(
+  async pipeline(
     items: readonly PipelineItem[],
     opts?: QueryOptions,
   ): Promise<readonly PipelineItemResult[]> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
-      return Promise.reject(
-        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Pipeline was canceled by AbortSignal', 0),
-      )
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Pipeline was canceled by AbortSignal', 0)
     }
     if (items.length === 0) {
-      return Promise.resolve([])
+      return []
     }
-    return this.runQueued(() => this.executePipelineDirect(items, opts))
+    const release = await this.acquireQueueTurn()
+    try {
+      return await this.executePipelineDirect(items, opts)
+    } finally {
+      release()
+    }
   }
 
-  prepare(
+  async prepare(
     sql: string,
     paramOids?: readonly number[],
     opts?: QueryOptions,
   ): Promise<PreparedStatement> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
-      return Promise.reject(
-        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Prepare was canceled by AbortSignal', 0),
-      )
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Prepare was canceled by AbortSignal', 0)
     }
-    return this.runQueued(() => this.executePrepareDirect(sql, paramOids ?? [], opts))
+    const release = await this.acquireQueueTurn()
+    try {
+      return await this.executePrepareDirect(sql, paramOids ?? [], opts)
+    } finally {
+      release()
+    }
   }
 
-  registerTypes(typeNames: readonly string[]): Promise<void> {
-    return this.runQueued(async () => {
+  async registerTypes(typeNames: readonly string[]): Promise<void> {
+    const release = await this.acquireQueueTurn()
+    try {
       this.ensureReady()
       if (this._txStatus !== 'I') {
         throw pgProtocolError(
@@ -599,62 +737,45 @@ export class PgClient {
           this.registry.registerNamedOid(nameVal, oidVal)
         }
       }
-    })
+    } finally {
+      release()
+    }
   }
 
-  withExclusiveSession<T>(fn: (session: PgExclusiveSession) => Promise<T>): Promise<T> {
-    return this.runQueued(() => {
+  async acquireExclusiveSession(): Promise<AcquiredExclusiveSession> {
+    const release = await this.acquireQueueTurn()
+    try {
       this.ensureReady()
-      const self = this
-      const session: PgExclusiveSession = {
-        get txStatus(): PgTxStatus {
-          return self._txStatus
-        },
-        registry: self.registry,
-        config: self.config,
-        query(
-          sql: string,
-          params?: readonly PgParam[],
-          opts?: QueryOptions,
-        ): Promise<QueryResult> {
-          return self.executeQueryDirect(sql, params ?? [], opts)
-        },
-        simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
-          return self.executeSimpleDirect(sql, opts)
-        },
-        pipeline(
-          items: readonly PipelineItem[],
-          opts?: QueryOptions,
-        ): Promise<readonly PipelineItemResult[]> {
-          return self.executePipelineDirect(items, opts)
-        },
-        writeFrames(chunks: readonly Uint8Array[]): Promise<void> {
-          return self.writeFrames(chunks)
-        },
-        readNextMessage(signal?: AbortSignal): Promise<BackendMessage> {
-          return self.readNextMessage(signal)
-        },
-        pauseReading(): void {
-          self.pauseReading()
-        },
-        resumeReading(): void {
-          self.resumeReading()
-        },
-        nextPortalName(): string {
-          return self.nextPortalName()
-        },
-        nextSavepointName(): string {
-          return self.nextSavepointName()
-        },
-        sendCancelRequest(): Promise<void> {
-          return self.sendCancelRequest()
-        },
-        destroy(err?: Error): void {
-          self.destroy(err)
-        },
-      }
-      return fn(session)
-    })
+      const session: PgExclusiveSession = new ClientExclusiveSession(
+        () => this._txStatus,
+        this.registry,
+        this.config,
+        (sql, params, opts) => this.executeQueryDirect(sql, params ?? [], opts),
+        (sql, opts) => this.executeSimpleDirect(sql, opts),
+        (items, opts) => this.executePipelineDirect(items, opts),
+        (chunks) => this.writeFrames(chunks),
+        (signal) => this.readNextMessage(signal),
+        () => this.pauseReading(),
+        () => this.resumeReading(),
+        () => this.nextPortalName(),
+        () => this.nextSavepointName(),
+        () => this.sendCancelRequest(),
+        (err) => this.destroy(err),
+      )
+      return { session, release }
+    } catch (err) {
+      release()
+      throw err
+    }
+  }
+
+  async withExclusiveSession<T>(fn: (session: PgExclusiveSession) => Promise<T>): Promise<T> {
+    const acquired = await this.acquireExclusiveSession()
+    try {
+      return await fn(acquired.session)
+    } finally {
+      acquired.release()
+    }
   }
 
   async sendCancelRequest(): Promise<void> {
@@ -720,9 +841,8 @@ export class PgClient {
       try {
         sock.cork()
         sock.write(encodeTerminate(), undefined, () => {
-          sock.end(undefined, undefined, () => {
-            finish()
-          })
+          sock.once('finish', onDone)
+          sock.end()
         })
       } catch {
         finish()
@@ -793,29 +913,29 @@ export class PgClient {
     return this.socket
   }
 
-  private runQueued<T>(fn: () => Promise<T>): Promise<T> {
+  private async acquireQueueTurn(): Promise<() => void> {
     const previous = this.queueTail
-    let release: (() => void) | undefined = undefined
+    const releaser: { fn: (() => void) | undefined } = { fn: undefined }
     const next = new Promise<void>((resolve) => {
-      release = resolve
+      releaser.fn = resolve
     })
     this.queueTail = next
 
-    return previous.then(async () => {
-      try {
-        return await fn()
-      } finally {
-        if (release !== undefined) {
-          release()
-        }
+    await previous
+    let released = false
+    return (): void => {
+      if (released) return
+      released = true
+      if (releaser.fn !== undefined) {
+        releaser.fn()
       }
-    })
+    }
   }
 
-  private async withCancellation<T>(
-    opts: QueryOptions | undefined,
-    op: () => Promise<T>,
-  ): Promise<T> {
+  private beginCancellation(opts: QueryOptions | undefined): {
+    readonly rethrow: (err: unknown) => never
+    readonly cleanup: () => void
+  } {
     const signal = opts?.signal
     if (signal !== undefined && signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
@@ -827,14 +947,14 @@ export class PgClient {
     let queryTimer: ReturnType<typeof setTimeout> | undefined = undefined
     let graceTimer: ReturnType<typeof setTimeout> | undefined = undefined
     let abortListener: (() => void) | undefined = undefined
-    let cancelReason: CancelReason | undefined = undefined
+    const cancelState: { reason: CancelReason | undefined } = { reason: undefined }
     let settled = false
 
     const triggerCancel = (reason: CancelReason): void => {
-      if (settled || cancelReason !== undefined) {
+      if (settled || cancelState.reason !== undefined) {
         return
       }
-      cancelReason = reason
+      cancelState.reason = reason
       const pid = this._backendPid
       const secret = this._backendSecretKey
       const target = this.cancelTarget
@@ -871,39 +991,41 @@ export class PgClient {
       signal.addEventListener('abort', abortListener, { once: true })
     }
 
-    try {
-      return await op()
-    } catch (err) {
-      if (cancelReason !== undefined) {
-        if (err instanceof PgDatabaseError && err.sqlState === '57014') {
-          throw pgTimeoutError(
-            cancelReason.code,
-            cancelReason.message,
-            cancelReason.timeoutMs,
-            { cause: err },
-          )
+    return {
+      rethrow(err: unknown): never {
+        const activeCancel = cancelState.reason
+        if (activeCancel !== undefined) {
+          if (err instanceof PgDatabaseError && err.sqlState === '57014') {
+            throw pgTimeoutError(
+              activeCancel.code,
+              activeCancel.message,
+              activeCancel.timeoutMs,
+              { cause: err },
+            )
+          }
+          if (err instanceof PgTimeoutError || err instanceof PgConnectionError) {
+            throw pgTimeoutError(
+              activeCancel.code,
+              activeCancel.message,
+              activeCancel.timeoutMs,
+              { cause: err },
+            )
+          }
         }
-        if (err instanceof PgTimeoutError || err instanceof PgConnectionError) {
-          throw pgTimeoutError(
-            cancelReason.code,
-            cancelReason.message,
-            cancelReason.timeoutMs,
-            { cause: err },
-          )
+        throw err
+      },
+      cleanup(): void {
+        settled = true
+        if (queryTimer !== undefined) {
+          clearTimeout(queryTimer)
         }
-      }
-      throw err
-    } finally {
-      settled = true
-      if (queryTimer !== undefined) {
-        clearTimeout(queryTimer)
-      }
-      if (graceTimer !== undefined) {
-        clearTimeout(graceTimer)
-      }
-      if (signal !== undefined && abortListener !== undefined) {
-        signal.removeEventListener('abort', abortListener)
-      }
+        if (graceTimer !== undefined) {
+          clearTimeout(graceTimer)
+        }
+        if (signal !== undefined && abortListener !== undefined) {
+          signal.removeEventListener('abort', abortListener)
+        }
+      },
     }
   }
 
@@ -956,12 +1078,19 @@ export class PgClient {
     }
   }
 
-  private executeQueryDirect(
+  private async executeQueryDirect(
     sql: string,
     params: readonly PgParam[],
     opts: QueryOptions | undefined,
   ): Promise<QueryResult> {
-    return this.withCancellation(opts, () => this.executeExtendedOnce(sql, params, opts, false))
+    const cancel = this.beginCancellation(opts)
+    try {
+      return await this.executeExtendedOnce(sql, params, opts, false)
+    } catch (err) {
+      return cancel.rethrow(err)
+    } finally {
+      cancel.cleanup()
+    }
   }
 
   private async executeExtendedOnce(
@@ -1186,11 +1315,12 @@ export class PgClient {
     }
   }
 
-  private executeSimpleDirect(
+  private async executeSimpleDirect(
     sql: string,
     opts: QueryOptions | undefined,
   ): Promise<readonly SimpleQueryResult[]> {
-    return this.withCancellation(opts, async () => {
+    const cancel = this.beginCancellation(opts)
+    try {
       const sock = this.ensureReady()
       const rowMode: PgRowMode = opts?.rowMode ?? 'both'
       await this.writeBuffer(sock, encodeSimpleQuery(sql))
@@ -1272,14 +1402,19 @@ export class PgClient {
             )
         }
       }
-    })
+    } catch (err) {
+      return cancel.rethrow(err)
+    } finally {
+      cancel.cleanup()
+    }
   }
 
-  private executePipelineDirect(
+  private async executePipelineDirect(
     items: readonly PipelineItem[],
     opts: QueryOptions | undefined,
   ): Promise<readonly PipelineItemResult[]> {
-    return this.withCancellation(opts, async () => {
+    const cancel = this.beginCancellation(opts)
+    try {
       const sock = this.ensureReady()
       const rowMode: PgRowMode = opts?.rowMode ?? 'both'
       const cacheEnabled = this.preparedCache.enabled
@@ -1403,7 +1538,11 @@ export class PgClient {
       }
 
       return await readPromise
-    })
+    } catch (err) {
+      return cancel.rethrow(err)
+    } finally {
+      cancel.cleanup()
+    }
   }
 
   private async readPipelineResponses(
@@ -1540,12 +1679,13 @@ export class PgClient {
     }
   }
 
-  private executePrepareDirect(
+  private async executePrepareDirect(
     sql: string,
     paramOids: readonly number[],
     opts: QueryOptions | undefined,
   ): Promise<PreparedStatement> {
-    return this.withCancellation(opts, async () => {
+    const cancel = this.beginCancellation(opts)
+    try {
       const sock = this.ensureReady()
       const stmtName = this.preparedCache.nextStatementName()
       const frames = this.drainPendingCloseFrames()
@@ -1586,7 +1726,7 @@ export class PgClient {
               throw dbError
             }
             const resultFormats = computeResultFormats(fields, this.registry)
-            const self = this
+            const owner = this
             let closedStmt = false
 
             const handle: PreparedStatement = {
@@ -1615,15 +1755,18 @@ export class PgClient {
                     ),
                   )
                 }
-                return self.runQueued(() =>
-                  self.withCancellation(execOpts, async () => {
-                    if (closedStmt) {
-                      throw pgConnectionError(
-                        PG_ERR_CLOSED,
-                        `Prepared statement '${stmtName}' has been closed`,
-                      )
-                    }
-                    const activeSock = self.ensureReady()
+                return (async (): Promise<QueryResult> => {
+                  const release = await owner.acquireQueueTurn()
+                  try {
+                    const execCancel = owner.beginCancellation(execOpts)
+                    try {
+                      if (closedStmt) {
+                        throw pgConnectionError(
+                          PG_ERR_CLOSED,
+                          `Prepared statement '${stmtName}' has been closed`,
+                        )
+                      }
+                      const activeSock = owner.ensureReady()
                     const rowMode: PgRowMode = execOpts?.rowMode ?? 'both'
                     const pList = execParams ?? []
                     const paramFormats: PgFormatCode[] = []
@@ -1631,7 +1774,7 @@ export class PgClient {
                     for (let i = 0; i < pList.length; i++) {
                       const p = pList[i]
                       const targetOid = describedParamOids[i] ?? 0
-                      const encoded = self.registry.encodeParam(
+                      const encoded = owner.registry.encodeParam(
                         p === undefined ? null : p,
                         targetOid,
                         true,
@@ -1640,13 +1783,13 @@ export class PgClient {
                       paramBytes.push(encoded.bytes)
                     }
 
-                    const execFrames = self.drainPendingCloseFrames()
+                    const execFrames = owner.drainPendingCloseFrames()
                     execFrames.push(
                       encodeBind('', stmtName, paramFormats, paramBytes, resultFormats),
                       encodeExecute('', 0),
                       encodeSync(),
                     )
-                    await self.writeBuffer(activeSock, concatChunks(execFrames))
+                    await owner.writeBuffer(activeSock, concatChunks(execFrames))
 
                     const rows: PgRow[] = []
                     const rawRows: (readonly PgValue[])[] = []
@@ -1655,13 +1798,13 @@ export class PgClient {
                     let execDbError: PgDatabaseError | undefined = undefined
 
                     while (true) {
-                      const reply = await self.readNextMessage()
+                      const reply = await owner.readNextMessage()
                       switch (reply.kind) {
                         case 'CloseComplete':
                         case 'BindComplete':
                           break
                         case 'DataRow':
-                          self.decodeDataRow(
+                          owner.decodeDataRow(
                             reply.columns,
                             fields,
                             resultFormats,
@@ -1686,7 +1829,7 @@ export class PgClient {
                           }
                           break
                         case 'ReadyForQuery':
-                          self._txStatus = reply.txStatus
+                          owner._txStatus = reply.txStatus
                           if (execDbError !== undefined) {
                             throw execDbError
                           }
@@ -1704,24 +1847,33 @@ export class PgClient {
                           )
                       }
                     }
-                  }),
-                )
+                    } catch (err) {
+                      return execCancel.rethrow(err)
+                    } finally {
+                      execCancel.cleanup()
+                    }
+                  } finally {
+                    release()
+                  }
+                })()
               },
               close(): Promise<void> {
                 if (closedStmt) {
                   return Promise.resolve()
                 }
                 closedStmt = true
-                return self.runQueued(async () => {
-                  if (self.closed || self.fatalError !== undefined || self.socket === undefined) {
-                    return
-                  }
-                  const activeSock = self.ensureReady()
+                return (async (): Promise<void> => {
+                  const release = await owner.acquireQueueTurn()
+                  try {
+                    if (owner.closed || owner.fatalError !== undefined || owner.socket === undefined) {
+                      return
+                    }
+                  const activeSock = owner.ensureReady()
                   const closeFrames = concatChunks([encodeClose('S', stmtName), encodeSync()])
-                  await self.writeBuffer(activeSock, closeFrames)
+                  await owner.writeBuffer(activeSock, closeFrames)
                   let closeErr: PgDatabaseError | undefined = undefined
                   while (true) {
-                    const reply = await self.readNextMessage()
+                    const reply = await owner.readNextMessage()
                     if (reply.kind === 'CloseComplete') {
                       continue
                     }
@@ -1732,7 +1884,7 @@ export class PgClient {
                       continue
                     }
                     if (reply.kind === 'ReadyForQuery') {
-                      self._txStatus = reply.txStatus
+                      owner._txStatus = reply.txStatus
                       if (closeErr !== undefined) {
                         throw closeErr
                       }
@@ -1743,7 +1895,10 @@ export class PgClient {
                       `Unexpected message while closing prepared statement: ${reply.kind}`,
                     )
                   }
-                })
+                  } finally {
+                    release()
+                  }
+                })()
               },
             }
 
@@ -1756,7 +1911,11 @@ export class PgClient {
             )
         }
       }
-    })
+    } catch (err) {
+      return cancel.rethrow(err)
+    } finally {
+      cancel.cleanup()
+    }
   }
 
   private writeFrames(chunks: readonly Uint8Array[]): Promise<void> {
