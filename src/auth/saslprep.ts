@@ -178,6 +178,126 @@ function isLCat(cp: number): boolean {
   return false
 }
 
+function composeLatinPair(base: number, mark: number): number {
+  switch (mark) {
+    case 0x0300:
+      switch (base) {
+        case 0x41: return 0xc0
+        case 0x45: return 0xc8
+        case 0x49: return 0xcc
+        case 0x4f: return 0xd2
+        case 0x55: return 0xd9
+        case 0x61: return 0xe0
+        case 0x65: return 0xe8
+        case 0x69: return 0xec
+        case 0x6f: return 0xf2
+        case 0x75: return 0xf9
+        default: return -1
+      }
+    case 0x0301:
+      switch (base) {
+        case 0x41: return 0xc1
+        case 0x45: return 0xc9
+        case 0x49: return 0xcd
+        case 0x4f: return 0xd3
+        case 0x55: return 0xda
+        case 0x59: return 0xdd
+        case 0x61: return 0xe1
+        case 0x65: return 0xe9
+        case 0x69: return 0xed
+        case 0x6f: return 0xf3
+        case 0x75: return 0xfa
+        case 0x79: return 0xfd
+        default: return -1
+      }
+    case 0x0302:
+      switch (base) {
+        case 0x41: return 0xc2
+        case 0x45: return 0xca
+        case 0x49: return 0xce
+        case 0x4f: return 0xd4
+        case 0x55: return 0xdb
+        case 0x61: return 0xe2
+        case 0x65: return 0xea
+        case 0x69: return 0xee
+        case 0x6f: return 0xf4
+        case 0x75: return 0xfb
+        default: return -1
+      }
+    case 0x0303:
+      switch (base) {
+        case 0x41: return 0xc3
+        case 0x4e: return 0xd1
+        case 0x4f: return 0xd5
+        case 0x61: return 0xe3
+        case 0x6e: return 0xf1
+        case 0x6f: return 0xf5
+        default: return -1
+      }
+    case 0x0308:
+      switch (base) {
+        case 0x41: return 0xc4
+        case 0x45: return 0xcb
+        case 0x49: return 0xcf
+        case 0x4f: return 0xd6
+        case 0x55: return 0xdc
+        case 0x61: return 0xe4
+        case 0x65: return 0xeb
+        case 0x69: return 0xef
+        case 0x6f: return 0xf6
+        case 0x75: return 0xfc
+        case 0x79: return 0xff
+        default: return -1
+      }
+    case 0x030a:
+      return base === 0x41 ? 0xc5 : base === 0x61 ? 0xe5 : -1
+    case 0x0327:
+      return base === 0x43 ? 0xc7 : base === 0x63 ? 0xe7 : -1
+    default:
+      return -1
+  }
+}
+
+function canonicalComposeNfkd(nfkd: string): string {
+  const cps: number[] = []
+  let idx = 0
+  while (idx < nfkd.length) {
+    const cp = nfkd.codePointAt(idx)
+    if (cp === undefined) {
+      break
+    }
+    idx += cp > 0xffff ? 2 : 1
+    if (cps.length > 0) {
+      const prev = cps[cps.length - 1]
+      if (prev !== undefined) {
+        // Algorithmic Hangul L+V and LV+T composition (Unicode §3.12)
+        if (prev >= 0x1100 && prev <= 0x1112 && cp >= 0x1161 && cp <= 0x1175) {
+          cps[cps.length - 1] = 0xac00 + ((prev - 0x1100) * 21 + (cp - 0x1161)) * 28
+          continue
+        }
+        if (prev >= 0xac00 && prev <= 0xd7a3 && (prev - 0xac00) % 28 === 0 && cp >= 0x11a8 && cp <= 0x11c2) {
+          cps[cps.length - 1] = prev + (cp - 0x11a7)
+          continue
+        }
+        const composed = composeLatinPair(prev, cp)
+        if (composed >= 0) {
+          cps[cps.length - 1] = composed
+          continue
+        }
+      }
+    }
+    cps.push(cp)
+  }
+  let out = ''
+  for (let i = 0; i < cps.length; i += 1) {
+    const cp = cps[i]
+    if (cp !== undefined) {
+      out += String.fromCodePoint(cp)
+    }
+  }
+  return out
+}
+
 export function saslPrep(input: string, allowUnassigned = false): string {
   if (isPrintableAsciiOnly(input)) {
     return input
@@ -210,7 +330,8 @@ export function saslPrep(input: string, allowUnassigned = false): string {
     i += step
   }
 
-  const normalized = mapped.normalize('NFKC')
+  // HyperTS String.normalize supports NFD/NFKD natively; compose NFKD into NFKC in pure TS.
+  const normalized = canonicalComposeNfkd(mapped.normalize('NFKD'))
 
   let hasRandALCat = false
   let hasLCat = false
