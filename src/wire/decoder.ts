@@ -75,7 +75,7 @@ export class WireDecoder {
   private readPos = 0
   private writePos = 0
   private readonly maxMessageBytes: number
-  private readonly textDecoder: TextDecoder = new TextDecoder()
+  private readonly textDecoder = new TextDecoder()
 
   constructor(maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES) {
     if (!Number.isInteger(maxMessageBytes) || maxMessageBytes < 4) {
@@ -109,8 +109,12 @@ export class WireDecoder {
     }
 
     if (this.buf.length >= needed) {
-      if (unread > 0) {
-        this.buf.copyWithin(0, this.readPos, this.writePos)
+      if (unread > 0 && this.readPos > 0) {
+        const src = this.buf
+        const offset = this.readPos
+        for (let i = 0; i < unread; i += 1) {
+          src[i] = src[offset + i] ?? 0
+        }
       }
       this.buf.set(chunk, unread)
       this.readPos = 0
