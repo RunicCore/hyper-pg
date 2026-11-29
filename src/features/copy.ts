@@ -20,6 +20,7 @@ import {
   encodeExecute,
   encodeFlush,
   encodeParse,
+  encodeSimpleQuery,
   encodeSync,
 } from '../wire/encoder.ts'
 
@@ -334,6 +335,7 @@ class CopyOutReader {
   private closed = false
   private canceling = false
   private readyReceived = false
+  private sawCancel57014 = false
   private paused = false
   private streamError: Error | undefined = undefined
 
@@ -502,6 +504,9 @@ class CopyOutReader {
           case 'EmptyQueryResponse':
             break
           case 'ErrorResponse':
+            if (msg.fields.sqlState === '57014') {
+              this.sawCancel57014 = true
+            }
             if (this.streamError === undefined && !this.canceling) {
               this.streamError = pgDatabaseError(msg.fields)
             }
@@ -619,13 +624,47 @@ class CopyOutReader {
         this.paused = false
         session.resumeReading()
       }
-      void session.sendCancelRequest()
-      await this.waitForReadyWithGrace()
+      // Give already-buffered small COPY OUT frames a brief tick to finish naturally so we
+      // do not send a late CancelRequest that could race with the next query on this connection.
+      await this.waitForReadyBriefly(10)
+      if (!this.readyReceived) {
+        const cancelSent = session.sendCancelRequest()
+        await this.waitForReadyWithGrace()
+        await cancelSent
+        // If PostgreSQL finished COPY OUT with CommandComplete before processing SIGINT,
+        // QueryCancelPending may still be armed in the backend. Flush it with an empty
+        // SimpleQuery so the next caller query never receives a stale 57014.
+        if (this.readyReceived && !this.sawCancel57014) {
+          try {
+            await session.writeFrames([encodeSimpleQuery('')])
+            await drainUntilReady(session)
+          } catch {
+            // Connection may already be closed/destroyed; ignore cleanup failure
+          }
+        }
+      }
     }
 
     if (fromAbortSignal) {
       this.wakeConsumerOnEnd()
     }
+  }
+
+  private waitForReadyBriefly(ms: number): Promise<void> {
+    if (this.readyReceived) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false
+      const done = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve()
+      }
+      this.readyWaiters.push(done)
+      const timer = setTimeout(done, ms)
+    })
   }
 
   private waitForReadyWithGrace(): Promise<void> {
