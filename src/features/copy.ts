@@ -220,23 +220,9 @@ export async function copyInOnSession(
       const iter = chunks[Symbol.asyncIterator]()
       while (true) {
         if (backendState.error !== undefined) {
-          if (iter.return !== undefined) {
-            try {
-              await iter.return()
-            } catch {
-              // Ignore cleanup errors when backend already failed
-            }
-          }
           break
         }
         if (signal !== undefined && signal.aborted) {
-          if (iter.return !== undefined) {
-            try {
-              await iter.return()
-            } catch {
-              // Ignore cleanup errors on abort
-            }
-          }
           throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
         }
         const raced = await Promise.race<CopyInNextRace>([
@@ -244,13 +230,6 @@ export async function copyInOnSession(
           backendErrorSignal,
         ])
         if (raced.kind === 'backend_error') {
-          if (iter.return !== undefined) {
-            try {
-              await iter.return()
-            } catch {
-              // Ignore cleanup errors when backend already failed
-            }
-          }
           break
         }
         const nextItem = raced.result
@@ -258,23 +237,9 @@ export async function copyInOnSession(
           break
         }
         if (backendState.error !== undefined) {
-          if (iter.return !== undefined) {
-            try {
-              await iter.return()
-            } catch {
-              // Ignore cleanup errors when backend already failed
-            }
-          }
           break
         }
         if (signal !== undefined && signal.aborted) {
-          if (iter.return !== undefined) {
-            try {
-              await iter.return()
-            } catch {
-              // Ignore cleanup errors on abort
-            }
-          }
           throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'COPY IN was canceled by AbortSignal', 0)
         }
         await sendChunkWithLimit(session, nextItem.value, chunkLimit, signal, backendState)
@@ -355,7 +320,7 @@ interface CopyOutConsumerWaiter {
   readonly reject: (err: Error) => void
 }
 
-class CopyOutIterator implements AsyncIterableIterator<Uint8Array> {
+class CopyOutReader {
   private readonly client: PgClient | undefined
   private readonly borrowedSession: PgExclusiveSession | undefined
   private readonly sql: string
@@ -401,10 +366,6 @@ class CopyOutIterator implements AsyncIterableIterator<Uint8Array> {
     this.signal = opts?.signal
     this.maxBufferChunks = maxChunks
     this.lowWatermark = maxChunks > 1 ? Math.floor(maxChunks / 2) : 1
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array> {
-    return this
   }
 
   async next(): Promise<IteratorResult<Uint8Array>> {
@@ -722,26 +683,17 @@ class CopyOutIterator implements AsyncIterableIterator<Uint8Array> {
   }
 }
 
-class CopyOutIterable implements AsyncIterable<Uint8Array> {
-  private readonly client: PgClient | undefined
-  private readonly session: PgExclusiveSession | undefined
-  private readonly sql: string
-  private readonly opts: CopyOutOptions | undefined
-
-  constructor(
-    client: PgClient | undefined,
-    session: PgExclusiveSession | undefined,
-    sql: string,
-    opts: CopyOutOptions | undefined,
-  ) {
-    this.client = client
-    this.session = session
-    this.sql = sql
-    this.opts = opts
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array> {
-    return new CopyOutIterator(this.client, this.session, this.sql, this.opts)
+async function* iterateCopyOut(reader: CopyOutReader): AsyncIterableIterator<Uint8Array> {
+  try {
+    while (true) {
+      const step = await reader.next()
+      if (step.done) {
+        return
+      }
+      yield step.value
+    }
+  } finally {
+    await reader.return()
   }
 }
 
@@ -750,7 +702,7 @@ export function copyOutOnSession(
   sql: string,
   opts?: CopyOutOptions,
 ): AsyncIterable<Uint8Array> {
-  return new CopyOutIterable(undefined, session, sql, opts)
+  return iterateCopyOut(new CopyOutReader(undefined, session, sql, opts))
 }
 
 export function copyOut(
@@ -758,5 +710,5 @@ export function copyOut(
   sql: string,
   opts?: CopyOutOptions,
 ): AsyncIterable<Uint8Array> {
-  return new CopyOutIterable(client, undefined, sql, opts)
+  return iterateCopyOut(new CopyOutReader(client, undefined, sql, opts))
 }
