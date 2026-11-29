@@ -1,0 +1,1980 @@
+// PgClient: PostgreSQL v3.0 connection, startup/auth, FIFO queue, LRU prepared cache,
+// pipelining, explicit prepare(), simple(), registerTypes(), and out-of-band CancelRequest.
+// Zero module-level heap state.
+
+import { Buffer } from '#buffer'
+import type { Socket } from '#net'
+import { computeMd5PasswordResponse } from '../auth/md5.ts'
+import { ScramClientSession } from '../auth/scram.ts'
+import { openTransport } from '../auth/tls.ts'
+import {
+  resolveClientConfig,
+  type PgClientConfig,
+  type ResolvedClientConfig,
+} from '../config.ts'
+import {
+  PG_ERR_AUTH_FAILED,
+  PG_ERR_CACHED_PLAN_INVALIDATED,
+  PG_ERR_CLOSED,
+  PG_ERR_CONNECTION_DROPPED,
+  PG_ERR_CONNECT_TIMEOUT,
+  PG_ERR_INVALID_CONFIG,
+  PG_ERR_QUERY_CANCELED,
+  PG_ERR_QUERY_TIMEOUT,
+  PG_ERR_UNEXPECTED_STATE,
+  PgConnectionError,
+  PgDatabaseError,
+  PgError,
+  PgTimeoutError,
+  pgConnectionError,
+  pgDatabaseError,
+  pgProtocolError,
+  pgTimeoutError,
+} from '../errors.ts'
+import { OID_TEXT_ARRAY } from '../types/oids.ts'
+import { TypeRegistry } from '../types/registry.ts'
+import { pgArray, type PgParam, type PgValue } from '../types/values.ts'
+import { WireDecoder } from '../wire/decoder.ts'
+import {
+  concatChunks,
+  encodeBind,
+  encodeClose,
+  encodeDescribe,
+  encodeExecute,
+  encodeFlush,
+  encodeParse,
+  encodePasswordMessage,
+  encodeSASLInitialResponse,
+  encodeSASLResponse,
+  encodeSimpleQuery,
+  encodeStartupMessage,
+  encodeSync,
+  encodeTerminate,
+} from '../wire/encoder.ts'
+import type {
+  BackendMessage,
+  PgFieldDescription,
+  PgFormatCode,
+  PgTxStatus,
+} from '../wire/messages.ts'
+import { sendCancelRequest, type CancelTarget } from './cancel.ts'
+import {
+  PreparedStatementCache,
+  buildStatementCacheKey,
+  computeResultFormats,
+  type CachedStatement,
+} from './prepared-cache.ts'
+import type {
+  ErrorListener,
+  NoticeListener,
+  NotificationListener,
+  PgExclusiveSession,
+  PgRow,
+  PgRowMode,
+  PipelineItem,
+  PipelineItemResult,
+  PreparedStatement,
+  QueryOptions,
+  QueryResult,
+  SimpleQueryResult,
+} from './types.ts'
+
+const PIPELINE_FLUSH_BATCH_ITEMS = 16
+const PIPELINE_FLUSH_BATCH_BYTES = 16384
+const CLOSE_DRAIN_TIMEOUT_MS = 1000
+
+interface CancelReason {
+  readonly code: number
+  readonly message: string
+  readonly timeoutMs: number
+}
+
+interface MessageWaiter {
+  readonly resolve: (msg: BackendMessage) => void
+  readonly reject: (err: Error) => void
+  readonly cleanup: () => void
+}
+
+interface PipelineItemPlan {
+  readonly cached: boolean
+  readonly fields: readonly PgFieldDescription[]
+  readonly resultFormats: readonly PgFormatCode[]
+}
+
+function isResolvedClientConfig(
+  config: PgClientConfig | ResolvedClientConfig,
+): config is ResolvedClientConfig {
+  return (
+    config.hosts !== undefined &&
+    config.hosts.length > 0 &&
+    typeof config.user === 'string' &&
+    'password' in config &&
+    typeof config.database === 'string' &&
+    config.ssl !== undefined &&
+    config.channelBinding !== undefined &&
+    config.targetSessionAttrs !== undefined &&
+    'applicationName' in config &&
+    'options' in config &&
+    typeof config.connectTimeoutMs === 'number' &&
+    typeof config.queryTimeoutMs === 'number' &&
+    typeof config.cancelGraceMs === 'number' &&
+    typeof config.maxMessageBytes === 'number' &&
+    config.preparedStatements !== undefined &&
+    typeof config.allowCleartextOverPlaintext === 'boolean' &&
+    typeof config.int8AsNumber === 'boolean' &&
+    config.timestamptzMode !== undefined
+  )
+}
+
+function parseNonNegativeDecimal(raw: string): number | null {
+  if (raw.length === 0) return null
+  let value = 0
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i)
+    if (ch < 48 || ch > 57) return null
+    value = value * 10 + (ch - 48)
+    if (!Number.isSafeInteger(value)) return null
+  }
+  return value
+}
+
+export function parseCommandCompleteTag(
+  tag: string,
+): { readonly command: string; readonly rowCount: number | null } {
+  const lastSpace = tag.lastIndexOf(' ')
+  if (lastSpace === -1) {
+    return { command: tag, rowCount: null }
+  }
+  const tail = tag.slice(lastSpace + 1)
+  const parsedCount = parseNonNegativeDecimal(tail)
+  if (parsedCount === null) {
+    return { command: tag, rowCount: null }
+  }
+  const firstSpace = tag.indexOf(' ')
+  const command = firstSpace === -1 ? tag : tag.slice(0, firstSpace)
+  return { command, rowCount: parsedCount }
+}
+
+function toPgError(err: unknown, fallbackCode: number, fallbackPrefix: string): PgError {
+  if (err instanceof PgError) {
+    return err
+  }
+  const cause = err instanceof Error ? err : new Error(String(err))
+  return pgConnectionError(fallbackCode, `${fallbackPrefix}: ${cause.message}`, undefined, {
+    cause,
+  })
+}
+
+export class PgClient {
+  readonly config: ResolvedClientConfig
+  readonly registry: TypeRegistry
+
+  private readonly decoder: WireDecoder
+  private readonly preparedCache: PreparedStatementCache
+  private readonly _parameterStatuses = new Map<string, string>()
+  private readonly noticeListeners = new Set<NoticeListener>()
+  private readonly notificationListeners = new Set<NotificationListener>()
+  private readonly errorListeners = new Set<ErrorListener>()
+
+  private socket: Socket | undefined = undefined
+  private cancelTarget: CancelTarget | undefined = undefined
+  private messageQueue: BackendMessage[] = []
+  private messageQueueHead = 0
+  private pendingWaiter: MessageWaiter | undefined = undefined
+  private pendingCloseStatements: string[] = []
+  private queueTail: Promise<void> = Promise.resolve()
+
+  private fatalError: PgError | undefined = undefined
+  private connected = false
+  private closed = false
+  private _txStatus: PgTxStatus = 'I'
+  private _backendPid: number | undefined = undefined
+  private _backendSecretKey: number | undefined = undefined
+  private portalSeq = 0
+  private savepointSeq = 0
+
+  private readonly handleSocketData: (chunk: Buffer | string) => void
+  private readonly handleSocketError: (err: Error) => void
+  private readonly handleSocketClose: () => void
+
+  constructor(config: PgClientConfig | ResolvedClientConfig, registry?: TypeRegistry) {
+    this.config = isResolvedClientConfig(config) ? config : resolveClientConfig(config)
+    this.registry =
+      registry !== undefined
+        ? registry
+        : new TypeRegistry({
+            int8AsNumber: this.config.int8AsNumber,
+            timestamptzMode: this.config.timestamptzMode,
+          })
+    this.decoder = new WireDecoder(this.config.maxMessageBytes)
+    this.preparedCache = new PreparedStatementCache(this.config.preparedStatements)
+
+    this.handleSocketData = (chunk: Buffer | string): void => {
+      this.onSocketData(chunk)
+    }
+    this.handleSocketError = (err: Error): void => {
+      this.onSocketError(err)
+    }
+    this.handleSocketClose = (): void => {
+      this.onSocketClose()
+    }
+  }
+
+  static async connect(
+    config: PgClientConfig | ResolvedClientConfig,
+    endpointIndex = 0,
+    signal?: AbortSignal,
+  ): Promise<PgClient> {
+    const client = new PgClient(config)
+    await client.connect(endpointIndex, signal)
+    return client
+  }
+
+  get txStatus(): PgTxStatus {
+    return this._txStatus
+  }
+
+  get backendPid(): number | undefined {
+    return this._backendPid
+  }
+
+  get backendSecretKey(): number | undefined {
+    return this._backendSecretKey
+  }
+
+  get isConnected(): boolean {
+    return this.connected && !this.closed && this.fatalError === undefined
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  get parameterStatuses(): ReadonlyMap<string, string> {
+    return this._parameterStatuses
+  }
+
+  getParameterStatus(name: string): string | undefined {
+    return this._parameterStatuses.get(name)
+  }
+
+  onNotice(listener: NoticeListener): () => void {
+    this.noticeListeners.add(listener)
+    return () => {
+      this.noticeListeners.delete(listener)
+    }
+  }
+
+  onNotification(listener: NotificationListener): () => void {
+    this.notificationListeners.add(listener)
+    return () => {
+      this.notificationListeners.delete(listener)
+    }
+  }
+
+  onError(listener: ErrorListener): () => void {
+    this.errorListeners.add(listener)
+    return () => {
+      this.errorListeners.delete(listener)
+    }
+  }
+
+  async connect(endpointIndex = 0, signal?: AbortSignal): Promise<void> {
+    if (this.closed) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Cannot connect a closed PgClient')
+    }
+    if (this.connected) {
+      throw pgProtocolError(PG_ERR_UNEXPECTED_STATE, 'PgClient is already connected')
+    }
+    if (signal !== undefined && signal.aborted) {
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection was aborted before connecting', 0)
+    }
+
+    const endpoint = this.config.hosts[endpointIndex]
+    if (endpoint === undefined) {
+      throw pgConnectionError(
+        PG_ERR_INVALID_CONFIG,
+        `Endpoint index ${endpointIndex} out of range (hosts.length=${this.config.hosts.length})`,
+      )
+    }
+
+    const transport = await openTransport(
+      endpoint,
+      this.config.ssl,
+      this.config.connectTimeoutMs,
+      signal,
+    )
+
+    const sock = transport.socket
+    this.socket = sock
+    if (transport.unixPath !== undefined) {
+      this.cancelTarget = { kind: 'unix', path: transport.unixPath }
+    } else if (
+      transport.resolvedAddress !== undefined &&
+      transport.resolvedPort !== undefined
+    ) {
+      this.cancelTarget = {
+        kind: 'tcp',
+        address: transport.resolvedAddress,
+        port: transport.resolvedPort,
+      }
+    } else if (endpoint.kind === 'tcp') {
+      this.cancelTarget = { kind: 'tcp', address: endpoint.host, port: endpoint.port }
+    } else {
+      this.cancelTarget = { kind: 'unix', path: endpoint.path }
+    }
+
+    sock.on('data', this.handleSocketData)
+    sock.on('error', this.handleSocketError)
+    sock.on('close', this.handleSocketClose)
+
+    let startupTimer: ReturnType<typeof setTimeout> | undefined = undefined
+    let startupAbortListener: (() => void) | undefined = undefined
+    let startupError: PgError | undefined = undefined
+
+    const failStartup = (err: PgError): void => {
+      if (startupError === undefined) {
+        startupError = err
+      }
+      this.destroy(err)
+    }
+
+    if (this.config.connectTimeoutMs > 0) {
+      const timeoutMs = this.config.connectTimeoutMs
+      startupTimer = setTimeout(() => {
+        failStartup(
+          pgTimeoutError(
+            PG_ERR_CONNECT_TIMEOUT,
+            `PostgreSQL startup timed out after ${timeoutMs}ms`,
+            timeoutMs,
+          ),
+        )
+      }, timeoutMs)
+    }
+
+    if (signal !== undefined) {
+      startupAbortListener = (): void => {
+        failStartup(
+          pgTimeoutError(PG_ERR_QUERY_CANCELED, 'PostgreSQL startup was aborted', 0),
+        )
+      }
+      if (signal.aborted) {
+        startupAbortListener()
+      } else {
+        signal.addEventListener('abort', startupAbortListener, { once: true })
+      }
+    }
+
+    try {
+      const startupParams: (readonly [string, string])[] = [
+        ['user', this.config.user],
+        ['database', this.config.database],
+        ['client_encoding', 'UTF8'],
+        ['DateStyle', 'ISO, MDY'],
+      ]
+      if (this.config.applicationName !== undefined) {
+        startupParams.push(['application_name', this.config.applicationName])
+      }
+      if (this.config.options !== undefined) {
+        startupParams.push(['options', this.config.options])
+      }
+
+      await this.writeBuffer(sock, encodeStartupMessage(startupParams))
+
+      let scramSession: ScramClientSession | undefined = undefined
+
+      while (true) {
+        const msg = await this.readNextMessage()
+        switch (msg.kind) {
+          case 'AuthenticationOk': {
+            if (scramSession !== undefined && !scramSession.verified) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Server sent AuthenticationOk before completing SCRAM verification',
+              )
+            }
+            break
+          }
+          case 'AuthenticationCleartextPassword': {
+            if (
+              !transport.tlsActive &&
+              endpoint.kind === 'tcp' &&
+              !this.config.allowCleartextOverPlaintext
+            ) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Refusing cleartext password over non-TLS TCP',
+              )
+            }
+            if (this.config.password === undefined) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Server requested cleartext password but no password was configured',
+              )
+            }
+            await this.writeBuffer(sock, encodePasswordMessage(this.config.password))
+            break
+          }
+          case 'AuthenticationMD5Password': {
+            if (this.config.password === undefined) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Server requested MD5 password but no password was configured',
+              )
+            }
+            const md5Resp = computeMd5PasswordResponse(
+              this.config.user,
+              this.config.password,
+              msg.salt,
+            )
+            await this.writeBuffer(sock, encodePasswordMessage(md5Resp))
+            break
+          }
+          case 'AuthenticationSASL': {
+            if (this.config.password === undefined) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Server requested SASL authentication but no password was configured',
+              )
+            }
+            scramSession = new ScramClientSession({
+              username: this.config.user,
+              password: this.config.password,
+              serverMechanisms: msg.mechanisms,
+              tlsActive: transport.tlsActive,
+              tlsServerEndPoint: transport.tlsServerEndPoint,
+              channelBinding: this.config.channelBinding,
+            })
+            const clientFirst = scramSession.clientFirstMessage()
+            await this.writeBuffer(
+              sock,
+              encodeSASLInitialResponse(scramSession.mechanism, clientFirst),
+            )
+            break
+          }
+          case 'AuthenticationSASLContinue': {
+            if (scramSession === undefined) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Unexpected AuthenticationSASLContinue without active SCRAM session',
+              )
+            }
+            const clientFinal = scramSession.processServerFirst(msg.data)
+            await this.writeBuffer(sock, encodeSASLResponse(clientFinal))
+            break
+          }
+          case 'AuthenticationSASLFinal': {
+            if (scramSession === undefined) {
+              throw pgConnectionError(
+                PG_ERR_AUTH_FAILED,
+                'Unexpected AuthenticationSASLFinal without active SCRAM session',
+              )
+            }
+            scramSession.verifyServerFinal(msg.data)
+            break
+          }
+          case 'AuthenticationUnsupported': {
+            throw pgConnectionError(
+              PG_ERR_AUTH_FAILED,
+              `Unsupported PostgreSQL authentication method: ${msg.authType}`,
+            )
+          }
+          case 'NegotiateProtocolVersion': {
+            // Continue startup; server follows with ErrorResponse if fatal or proceeds normally.
+            break
+          }
+          case 'BackendKeyData': {
+            this._backendPid = msg.processId
+            this._backendSecretKey = msg.secretKey
+            break
+          }
+          case 'ErrorResponse': {
+            throw pgDatabaseError(msg.fields)
+          }
+          case 'ReadyForQuery': {
+            this._txStatus = msg.txStatus
+            this.connected = true
+            return
+          }
+          default: {
+            throw pgProtocolError(
+              PG_ERR_UNEXPECTED_STATE,
+              `Unexpected backend message during startup: ${msg.kind}`,
+            )
+          }
+        }
+      }
+    } catch (err) {
+      const finalErr =
+        startupError !== undefined
+          ? startupError
+          : err instanceof PgError
+            ? err
+            : toPgError(err, PG_ERR_CONNECTION_DROPPED, 'PostgreSQL startup failed')
+      this.destroy(finalErr)
+      throw finalErr
+    } finally {
+      if (startupTimer !== undefined) {
+        clearTimeout(startupTimer)
+      }
+      if (signal !== undefined && startupAbortListener !== undefined) {
+        signal.removeEventListener('abort', startupAbortListener)
+      }
+    }
+  }
+
+  query(
+    sql: string,
+    params?: readonly PgParam[],
+    opts?: QueryOptions,
+  ): Promise<QueryResult> {
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0),
+      )
+    }
+    return this.runQueued(() => this.executeQueryDirect(sql, params ?? [], opts))
+  }
+
+  simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0),
+      )
+    }
+    return this.runQueued(() => this.executeSimpleDirect(sql, opts))
+  }
+
+  pipeline(
+    items: readonly PipelineItem[],
+    opts?: QueryOptions,
+  ): Promise<readonly PipelineItemResult[]> {
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Pipeline was canceled by AbortSignal', 0),
+      )
+    }
+    if (items.length === 0) {
+      return Promise.resolve([])
+    }
+    return this.runQueued(() => this.executePipelineDirect(items, opts))
+  }
+
+  prepare(
+    sql: string,
+    paramOids?: readonly number[],
+    opts?: QueryOptions,
+  ): Promise<PreparedStatement> {
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Prepare was canceled by AbortSignal', 0),
+      )
+    }
+    return this.runQueued(() => this.executePrepareDirect(sql, paramOids ?? [], opts))
+  }
+
+  registerTypes(typeNames: readonly string[]): Promise<void> {
+    return this.runQueued(async () => {
+      this.ensureReady()
+      if (this._txStatus !== 'I') {
+        throw pgProtocolError(
+          PG_ERR_UNEXPECTED_STATE,
+          `registerTypes() requires an idle connection outside a transaction (txStatus='${this._txStatus}')`,
+        )
+      }
+      if (typeNames.length === 0) {
+        return
+      }
+      const res = await this.executeQueryDirect(
+        'SELECT typname, oid FROM pg_type WHERE typname = ANY($1::text[])',
+        [pgArray(OID_TEXT_ARRAY, typeNames)],
+        { rowMode: 'array' },
+      )
+      for (let i = 0; i < res.rawRows.length; i++) {
+        const row = res.rawRows[i]
+        if (row === undefined) continue
+        const nameVal = row[0]
+        const oidVal = row[1]
+        if (typeof nameVal === 'string' && typeof oidVal === 'number') {
+          this.registry.registerNamedOid(nameVal, oidVal)
+        }
+      }
+    })
+  }
+
+  withExclusiveSession<T>(fn: (session: PgExclusiveSession) => Promise<T>): Promise<T> {
+    return this.runQueued(() => {
+      this.ensureReady()
+      const self = this
+      const session: PgExclusiveSession = {
+        get txStatus(): PgTxStatus {
+          return self._txStatus
+        },
+        registry: self.registry,
+        config: self.config,
+        query(
+          sql: string,
+          params?: readonly PgParam[],
+          opts?: QueryOptions,
+        ): Promise<QueryResult> {
+          return self.executeQueryDirect(sql, params ?? [], opts)
+        },
+        simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
+          return self.executeSimpleDirect(sql, opts)
+        },
+        pipeline(
+          items: readonly PipelineItem[],
+          opts?: QueryOptions,
+        ): Promise<readonly PipelineItemResult[]> {
+          return self.executePipelineDirect(items, opts)
+        },
+        writeFrames(chunks: readonly Uint8Array[]): Promise<void> {
+          return self.writeFrames(chunks)
+        },
+        readNextMessage(signal?: AbortSignal): Promise<BackendMessage> {
+          return self.readNextMessage(signal)
+        },
+        pauseReading(): void {
+          self.pauseReading()
+        },
+        resumeReading(): void {
+          self.resumeReading()
+        },
+        nextPortalName(): string {
+          return self.nextPortalName()
+        },
+        nextSavepointName(): string {
+          return self.nextSavepointName()
+        },
+        sendCancelRequest(): Promise<void> {
+          return self.sendCancelRequest()
+        },
+        destroy(err?: Error): void {
+          self.destroy(err)
+        },
+      }
+      return fn(session)
+    })
+  }
+
+  async sendCancelRequest(): Promise<void> {
+    const pid = this._backendPid
+    const secret = this._backendSecretKey
+    const target = this.cancelTarget
+    if (pid === undefined || secret === undefined || target === undefined) {
+      return
+    }
+    await sendCancelRequest(target, pid, secret, this.config.cancelGraceMs)
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) {
+      return
+    }
+    // Wait for any already-queued operations to settle before terminating
+    try {
+      await this.queueTail
+    } catch {
+      // Individual operation callers already received their errors
+    }
+    if (this.closed) {
+      return
+    }
+    this.closed = true
+    const closedErr = pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
+    if (this.fatalError === undefined) {
+      this.fatalError = closedErr
+    }
+    this.rejectPendingWaiter(closedErr)
+
+    const sock = this.socket
+    if (sock === undefined) {
+      return
+    }
+
+    this.detachSocketListeners(sock)
+    this.socket = undefined
+
+    if (sock.destroyed) {
+      return
+    }
+
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        sock.off('close', onDone)
+        sock.off('error', onDone)
+        sock.destroy()
+        resolve()
+      }
+      const onDone = (): void => {
+        finish()
+      }
+      const timer = setTimeout(finish, CLOSE_DRAIN_TIMEOUT_MS)
+      sock.once('close', onDone)
+      sock.once('error', onDone)
+
+      try {
+        sock.cork()
+        sock.write(encodeTerminate(), undefined, () => {
+          sock.end(undefined, undefined, () => {
+            finish()
+          })
+        })
+      } catch {
+        finish()
+      } finally {
+        sock.uncork()
+      }
+    })
+  }
+
+  destroy(err?: Error): void {
+    const reason =
+      err instanceof PgError
+        ? err
+        : pgConnectionError(
+            PG_ERR_CLOSED,
+            err !== undefined ? err.message : 'Client destroyed',
+            undefined,
+            err !== undefined ? { cause: err } : undefined,
+          )
+    this.closed = true
+    if (this.fatalError === undefined) {
+      this.fatalError = reason
+    }
+    this.rejectPendingWaiter(this.fatalError)
+
+    const sock = this.socket
+    if (sock !== undefined) {
+      this.detachSocketListeners(sock)
+      this.socket = undefined
+      if (!sock.destroyed) {
+        sock.destroy()
+      }
+    }
+  }
+
+  private nextPortalName(): string {
+    this.portalSeq += 1
+    return `_hpg_p_${this.portalSeq}`
+  }
+
+  private nextSavepointName(): string {
+    this.savepointSeq += 1
+    return `_hpg_sp_${this.savepointSeq}`
+  }
+
+  private pauseReading(): void {
+    if (this.socket !== undefined && !this.socket.destroyed) {
+      this.socket.pause()
+    }
+  }
+
+  private resumeReading(): void {
+    if (this.socket !== undefined && !this.socket.destroyed) {
+      this.socket.resume()
+    }
+  }
+
+  private ensureReady(): Socket {
+    if (this.fatalError !== undefined) {
+      throw this.fatalError
+    }
+    if (this.closed) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
+    }
+    if (!this.connected || this.socket === undefined) {
+      throw pgProtocolError(PG_ERR_UNEXPECTED_STATE, 'PgClient is not connected')
+    }
+    return this.socket
+  }
+
+  private runQueued<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.queueTail
+    let release: (() => void) | undefined = undefined
+    const next = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.queueTail = next
+
+    return previous.then(async () => {
+      try {
+        return await fn()
+      } finally {
+        if (release !== undefined) {
+          release()
+        }
+      }
+    })
+  }
+
+  private async withCancellation<T>(
+    opts: QueryOptions | undefined,
+    op: () => Promise<T>,
+  ): Promise<T> {
+    const signal = opts?.signal
+    if (signal !== undefined && signal.aborted) {
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
+    }
+
+    const effectiveTimeoutMs =
+      opts?.timeoutMs !== undefined ? opts.timeoutMs : this.config.queryTimeoutMs
+
+    let queryTimer: ReturnType<typeof setTimeout> | undefined = undefined
+    let graceTimer: ReturnType<typeof setTimeout> | undefined = undefined
+    let abortListener: (() => void) | undefined = undefined
+    let cancelReason: CancelReason | undefined = undefined
+    let settled = false
+
+    const triggerCancel = (reason: CancelReason): void => {
+      if (settled || cancelReason !== undefined) {
+        return
+      }
+      cancelReason = reason
+      const pid = this._backendPid
+      const secret = this._backendSecretKey
+      const target = this.cancelTarget
+      if (pid !== undefined && secret !== undefined && target !== undefined) {
+        void sendCancelRequest(target, pid, secret, this.config.cancelGraceMs)
+        graceTimer = setTimeout(() => {
+          if (!settled) {
+            this.destroy(pgTimeoutError(reason.code, reason.message, reason.timeoutMs))
+          }
+        }, this.config.cancelGraceMs)
+      } else {
+        this.destroy(pgTimeoutError(reason.code, reason.message, reason.timeoutMs))
+      }
+    }
+
+    if (effectiveTimeoutMs > 0) {
+      queryTimer = setTimeout(() => {
+        triggerCancel({
+          code: PG_ERR_QUERY_TIMEOUT,
+          message: `Query timed out after ${effectiveTimeoutMs}ms`,
+          timeoutMs: effectiveTimeoutMs,
+        })
+      }, effectiveTimeoutMs)
+    }
+
+    if (signal !== undefined) {
+      abortListener = (): void => {
+        triggerCancel({
+          code: PG_ERR_QUERY_CANCELED,
+          message: 'Query was canceled by AbortSignal',
+          timeoutMs: 0,
+        })
+      }
+      signal.addEventListener('abort', abortListener, { once: true })
+    }
+
+    try {
+      return await op()
+    } catch (err) {
+      if (cancelReason !== undefined) {
+        if (err instanceof PgDatabaseError && err.sqlState === '57014') {
+          throw pgTimeoutError(
+            cancelReason.code,
+            cancelReason.message,
+            cancelReason.timeoutMs,
+            { cause: err },
+          )
+        }
+        if (err instanceof PgTimeoutError || err instanceof PgConnectionError) {
+          throw pgTimeoutError(
+            cancelReason.code,
+            cancelReason.message,
+            cancelReason.timeoutMs,
+            { cause: err },
+          )
+        }
+      }
+      throw err
+    } finally {
+      settled = true
+      if (queryTimer !== undefined) {
+        clearTimeout(queryTimer)
+      }
+      if (graceTimer !== undefined) {
+        clearTimeout(graceTimer)
+      }
+      if (signal !== undefined && abortListener !== undefined) {
+        signal.removeEventListener('abort', abortListener)
+      }
+    }
+  }
+
+  private drainPendingCloseFrames(): Uint8Array[] {
+    if (this.pendingCloseStatements.length === 0) {
+      return []
+    }
+    const frames: Uint8Array[] = []
+    for (let i = 0; i < this.pendingCloseStatements.length; i++) {
+      const stmtName = this.pendingCloseStatements[i]
+      if (stmtName !== undefined) {
+        frames.push(encodeClose('S', stmtName))
+      }
+    }
+    this.pendingCloseStatements = []
+    return frames
+  }
+
+  private decodeDataRow(
+    columns: readonly (Uint8Array | null)[],
+    fields: readonly PgFieldDescription[],
+    formats: readonly PgFormatCode[],
+    rowMode: PgRowMode,
+    rows: PgRow[],
+    rawRows: (readonly PgValue[])[],
+  ): void {
+    const colCount = fields.length
+    const decoded: PgValue[] = []
+    const rowMap = rowMode === 'map' || rowMode === 'both' ? new Map<string, PgValue>() : undefined
+
+    for (let i = 0; i < colCount; i++) {
+      const field = fields[i]
+      if (field === undefined) continue
+      const colBytes = i < columns.length ? (columns[i] ?? null) : null
+      const fmt: PgFormatCode = i < formats.length ? (formats[i] ?? 0) : field.format
+      const val = this.registry.decodeColumn(field.typeOid, fmt, colBytes)
+      if (rowMode === 'array' || rowMode === 'both') {
+        decoded.push(val)
+      }
+      if (rowMap !== undefined) {
+        rowMap.set(field.name, val)
+      }
+    }
+
+    if (rowMode === 'array' || rowMode === 'both') {
+      rawRows.push(decoded)
+    }
+    if (rowMap !== undefined) {
+      rows.push(rowMap)
+    }
+  }
+
+  private executeQueryDirect(
+    sql: string,
+    params: readonly PgParam[],
+    opts: QueryOptions | undefined,
+  ): Promise<QueryResult> {
+    return this.withCancellation(opts, () => this.executeExtendedOnce(sql, params, opts, false))
+  }
+
+  private async executeExtendedOnce(
+    sql: string,
+    params: readonly PgParam[],
+    opts: QueryOptions | undefined,
+    isRetry: boolean,
+  ): Promise<QueryResult> {
+    const sock = this.ensureReady()
+    const rowMode: PgRowMode = opts?.rowMode ?? 'both'
+
+    const inferredOids: number[] = []
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i]
+      inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
+    }
+
+    const cacheEnabled = this.preparedCache.enabled
+    const cacheKey = cacheEnabled ? buildStatementCacheKey(sql, inferredOids) : ''
+    const cached = cacheEnabled ? this.preparedCache.get(cacheKey) : undefined
+
+    const frames = this.drainPendingCloseFrames()
+
+    if (cached !== undefined) {
+      // Cache hit: 1-RTT binary parameters + per-column binary/text result formats
+      const paramFormats: PgFormatCode[] = []
+      const paramBytes: (Uint8Array | null)[] = []
+      for (let i = 0; i < params.length; i++) {
+        const p = params[i]
+        const targetOid = cached.paramOids[i] ?? 0
+        const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, true)
+        paramFormats.push(encoded.format)
+        paramBytes.push(encoded.bytes)
+      }
+
+      frames.push(
+        encodeBind('', cached.name, paramFormats, paramBytes, cached.resultFormats),
+        encodeExecute('', 0),
+        encodeSync(),
+      )
+      await this.writeBuffer(sock, concatChunks(frames))
+
+      const rows: PgRow[] = []
+      const rawRows: (readonly PgValue[])[] = []
+      let command = ''
+      let rowCount: number | null = null
+      let dbError: PgDatabaseError | undefined = undefined
+
+      while (true) {
+        const msg = await this.readNextMessage()
+        switch (msg.kind) {
+          case 'CloseComplete':
+          case 'BindComplete':
+            break
+          case 'DataRow':
+            this.decodeDataRow(
+              msg.columns,
+              cached.fields,
+              cached.resultFormats,
+              rowMode,
+              rows,
+              rawRows,
+            )
+            break
+          case 'CommandComplete': {
+            const parsed = parseCommandCompleteTag(msg.tag)
+            command = parsed.command
+            rowCount = parsed.rowCount
+            break
+          }
+          case 'EmptyQueryResponse':
+            command = ''
+            rowCount = null
+            break
+          case 'ErrorResponse':
+            if (dbError === undefined) {
+              dbError = pgDatabaseError(msg.fields)
+            }
+            break
+          case 'ReadyForQuery':
+            this._txStatus = msg.txStatus
+            if (dbError !== undefined) {
+              if (
+                dbError.code === PG_ERR_CACHED_PLAN_INVALIDATED &&
+                this._txStatus === 'I' &&
+                !isRetry
+              ) {
+                this.preparedCache.deleteByKey(cacheKey)
+                this.pendingCloseStatements.push(cached.name)
+                return this.executeExtendedOnce(sql, params, opts, true)
+              }
+              throw dbError
+            }
+            return {
+              command,
+              rowCount,
+              fields: cached.fields,
+              rows,
+              rawRows,
+            }
+          default:
+            throw pgProtocolError(
+              PG_ERR_UNEXPECTED_STATE,
+              `Unexpected message during cached query execution: ${msg.kind}`,
+            )
+        }
+      }
+    }
+
+    // Cache miss (or unnamed mode): 1-RTT safe text execution
+    const stmtName = cacheEnabled ? this.preparedCache.nextStatementName() : ''
+    const paramFormats: PgFormatCode[] = []
+    const paramBytes: (Uint8Array | null)[] = []
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i]
+      const targetOid = inferredOids[i] ?? 0
+      const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, false)
+      paramFormats.push(encoded.format)
+      paramBytes.push(encoded.bytes)
+    }
+
+    frames.push(
+      encodeParse(stmtName, sql, inferredOids),
+      encodeDescribe('S', stmtName),
+      encodeBind('', stmtName, paramFormats, paramBytes, [0]),
+      encodeExecute('', 0),
+      encodeSync(),
+    )
+    await this.writeBuffer(sock, concatChunks(frames))
+
+    let parseCompleted = false
+    let describedParamOids: readonly number[] = inferredOids
+    let fields: readonly PgFieldDescription[] = []
+    let textFormats: readonly PgFormatCode[] = []
+    const rows: PgRow[] = []
+    const rawRows: (readonly PgValue[])[] = []
+    let command = ''
+    let rowCount: number | null = null
+    let dbError: PgDatabaseError | undefined = undefined
+
+    while (true) {
+      const msg = await this.readNextMessage()
+      switch (msg.kind) {
+        case 'CloseComplete':
+        case 'BindComplete':
+          break
+        case 'ParseComplete':
+          parseCompleted = true
+          break
+        case 'ParameterDescription':
+          describedParamOids = msg.oids
+          break
+        case 'RowDescription': {
+          fields = msg.fields
+          const fmts: PgFormatCode[] = []
+          for (let i = 0; i < msg.fields.length; i++) {
+            fmts.push(0)
+          }
+          textFormats = fmts
+          break
+        }
+        case 'NoData':
+          fields = []
+          textFormats = []
+          break
+        case 'DataRow':
+          this.decodeDataRow(msg.columns, fields, textFormats, rowMode, rows, rawRows)
+          break
+        case 'CommandComplete': {
+          const parsed = parseCommandCompleteTag(msg.tag)
+          command = parsed.command
+          rowCount = parsed.rowCount
+          break
+        }
+        case 'EmptyQueryResponse':
+          command = ''
+          rowCount = null
+          break
+        case 'ErrorResponse':
+          if (dbError === undefined) {
+            dbError = pgDatabaseError(msg.fields)
+          }
+          break
+        case 'ReadyForQuery': {
+          this._txStatus = msg.txStatus
+          if (cacheEnabled && parseCompleted) {
+            if (dbError === undefined) {
+              const entry: CachedStatement = {
+                name: stmtName,
+                sql,
+                paramKey: cacheKey,
+                paramOids: describedParamOids,
+                fields,
+                resultFormats: computeResultFormats(fields, this.registry),
+              }
+              const evicted = this.preparedCache.put(entry)
+              if (evicted !== undefined) {
+                this.pendingCloseStatements.push(evicted.name)
+              }
+            } else {
+              // Parse succeeded on server before Bind/Execute failed; close to prevent leak
+              this.pendingCloseStatements.push(stmtName)
+            }
+          }
+          if (dbError !== undefined) {
+            throw dbError
+          }
+          return {
+            command,
+            rowCount,
+            fields,
+            rows,
+            rawRows,
+          }
+        }
+        default:
+          throw pgProtocolError(
+            PG_ERR_UNEXPECTED_STATE,
+            `Unexpected message during extended query execution: ${msg.kind}`,
+          )
+      }
+    }
+  }
+
+  private executeSimpleDirect(
+    sql: string,
+    opts: QueryOptions | undefined,
+  ): Promise<readonly SimpleQueryResult[]> {
+    return this.withCancellation(opts, async () => {
+      const sock = this.ensureReady()
+      const rowMode: PgRowMode = opts?.rowMode ?? 'both'
+      await this.writeBuffer(sock, encodeSimpleQuery(sql))
+
+      const results: SimpleQueryResult[] = []
+      let currentFields: readonly PgFieldDescription[] = []
+      let currentFormats: readonly PgFormatCode[] = []
+      let currentRows: PgRow[] = []
+      let currentRawRows: (readonly PgValue[])[] = []
+      let dbError: PgDatabaseError | undefined = undefined
+
+      while (true) {
+        const msg = await this.readNextMessage()
+        switch (msg.kind) {
+          case 'RowDescription': {
+            currentFields = msg.fields
+            const fmts: PgFormatCode[] = []
+            for (let i = 0; i < msg.fields.length; i++) {
+              fmts.push(0)
+            }
+            currentFormats = fmts
+            currentRows = []
+            currentRawRows = []
+            break
+          }
+          case 'DataRow':
+            this.decodeDataRow(
+              msg.columns,
+              currentFields,
+              currentFormats,
+              rowMode,
+              currentRows,
+              currentRawRows,
+            )
+            break
+          case 'CommandComplete': {
+            const parsed = parseCommandCompleteTag(msg.tag)
+            results.push({
+              command: parsed.command,
+              rowCount: parsed.rowCount,
+              fields: currentFields,
+              rows: currentRows,
+              rawRows: currentRawRows,
+            })
+            currentFields = []
+            currentFormats = []
+            currentRows = []
+            currentRawRows = []
+            break
+          }
+          case 'EmptyQueryResponse':
+            results.push({
+              command: '',
+              rowCount: null,
+              fields: [],
+              rows: [],
+              rawRows: [],
+            })
+            currentFields = []
+            currentFormats = []
+            currentRows = []
+            currentRawRows = []
+            break
+          case 'ErrorResponse':
+            if (dbError === undefined) {
+              dbError = pgDatabaseError(msg.fields)
+            }
+            break
+          case 'ReadyForQuery':
+            this._txStatus = msg.txStatus
+            if (dbError !== undefined) {
+              throw dbError
+            }
+            return results
+          default:
+            throw pgProtocolError(
+              PG_ERR_UNEXPECTED_STATE,
+              `Unexpected message during simple query: ${msg.kind}`,
+            )
+        }
+      }
+    })
+  }
+
+  private executePipelineDirect(
+    items: readonly PipelineItem[],
+    opts: QueryOptions | undefined,
+  ): Promise<readonly PipelineItemResult[]> {
+    return this.withCancellation(opts, async () => {
+      const sock = this.ensureReady()
+      const rowMode: PgRowMode = opts?.rowMode ?? 'both'
+      const cacheEnabled = this.preparedCache.enabled
+
+      const plans: PipelineItemPlan[] = []
+      const itemFrameGroups: Uint8Array[][] = []
+
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]
+        if (item === undefined) continue
+        const params = item.params ?? []
+        const inferredOids: number[] = []
+        for (let j = 0; j < params.length; j++) {
+          const p = params[j]
+          inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
+        }
+
+        const cached = cacheEnabled
+          ? this.preparedCache.get(buildStatementCacheKey(item.sql, inferredOids))
+          : undefined
+
+        if (cached !== undefined) {
+          const paramFormats: PgFormatCode[] = []
+          const paramBytes: (Uint8Array | null)[] = []
+          for (let j = 0; j < params.length; j++) {
+            const p = params[j]
+            const targetOid = cached.paramOids[j] ?? 0
+            const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, true)
+            paramFormats.push(encoded.format)
+            paramBytes.push(encoded.bytes)
+          }
+          plans.push({
+            cached: true,
+            fields: cached.fields,
+            resultFormats: cached.resultFormats,
+          })
+          itemFrameGroups.push([
+            encodeBind('', cached.name, paramFormats, paramBytes, cached.resultFormats),
+            encodeExecute('', 0),
+          ])
+        } else {
+          // Unnamed statement + safe text format so mid-pipeline failure never pollutes LRU
+          const paramFormats: PgFormatCode[] = []
+          const paramBytes: (Uint8Array | null)[] = []
+          for (let j = 0; j < params.length; j++) {
+            const p = params[j]
+            const targetOid = inferredOids[j] ?? 0
+            const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, false)
+            paramFormats.push(encoded.format)
+            paramBytes.push(encoded.bytes)
+          }
+          plans.push({
+            cached: false,
+            fields: [],
+            resultFormats: [0],
+          })
+          itemFrameGroups.push([
+            encodeParse('', item.sql, inferredOids),
+            encodeDescribe('S', ''),
+            encodeBind('', '', paramFormats, paramBytes, [0]),
+            encodeExecute('', 0),
+          ])
+        }
+      }
+
+      // Start reading backend responses CONCURRENTLY before writing to prevent TCP deadlock
+      const readPromise = this.readPipelineResponses(plans, rowMode)
+
+      const pendingCloses = this.drainPendingCloseFrames()
+      let batchFrames: Uint8Array[] = pendingCloses
+      let batchBytes = 0
+      for (let i = 0; i < batchFrames.length; i++) {
+        const f = batchFrames[i]
+        if (f !== undefined) batchBytes += f.length
+      }
+      let itemsInBatch = 0
+
+      let writeErr: unknown = undefined
+      try {
+        for (let i = 0; i < itemFrameGroups.length; i++) {
+          const group = itemFrameGroups[i]
+          if (group === undefined) continue
+          for (let j = 0; j < group.length; j++) {
+            const frame = group[j]
+            if (frame !== undefined) {
+              batchFrames.push(frame)
+              batchBytes += frame.length
+            }
+          }
+          itemsInBatch += 1
+
+          const isLast = i === itemFrameGroups.length - 1
+          if (isLast) {
+            batchFrames.push(encodeSync())
+            await this.writeBuffer(sock, concatChunks(batchFrames))
+            batchFrames = []
+            batchBytes = 0
+            itemsInBatch = 0
+          } else if (
+            itemsInBatch >= PIPELINE_FLUSH_BATCH_ITEMS ||
+            batchBytes >= PIPELINE_FLUSH_BATCH_BYTES
+          ) {
+            batchFrames.push(encodeFlush())
+            await this.writeBuffer(sock, concatChunks(batchFrames))
+            batchFrames = []
+            batchBytes = 0
+            itemsInBatch = 0
+          }
+        }
+      } catch (err) {
+        writeErr = err
+      }
+
+      if (writeErr !== undefined) {
+        try {
+          await readPromise
+        } catch {
+          // Prefer the originating write error
+        }
+        throw writeErr
+      }
+
+      return await readPromise
+    })
+  }
+
+  private async readPipelineResponses(
+    plans: readonly PipelineItemPlan[],
+    rowMode: PgRowMode,
+  ): Promise<readonly PipelineItemResult[]> {
+    const results: PipelineItemResult[] = []
+    let itemIndex = 0
+    let aborted = false
+
+    const initItem = (
+      idx: number,
+    ): {
+      fields: readonly PgFieldDescription[]
+      formats: readonly PgFormatCode[]
+      rows: PgRow[]
+      rawRows: (readonly PgValue[])[]
+    } => {
+      const plan = plans[idx]
+      if (plan !== undefined && plan.cached) {
+        return {
+          fields: plan.fields,
+          formats: plan.resultFormats,
+          rows: [],
+          rawRows: [],
+        }
+      }
+      return {
+        fields: [],
+        formats: [],
+        rows: [],
+        rawRows: [],
+      }
+    }
+
+    let current = initItem(0)
+
+    while (true) {
+      const msg = await this.readNextMessage()
+      if (msg.kind === 'ReadyForQuery') {
+        this._txStatus = msg.txStatus
+        while (results.length < plans.length) {
+          results.push({ kind: 'aborted' })
+        }
+        return results
+      }
+
+      if (aborted) {
+        continue
+      }
+
+      switch (msg.kind) {
+        case 'CloseComplete':
+        case 'ParseComplete':
+        case 'ParameterDescription':
+        case 'BindComplete':
+          break
+        case 'RowDescription': {
+          const fmts: PgFormatCode[] = []
+          for (let i = 0; i < msg.fields.length; i++) {
+            const f = msg.fields[i]
+            fmts.push(f !== undefined ? f.format : 0)
+          }
+          current = {
+            fields: msg.fields,
+            formats: fmts,
+            rows: current.rows,
+            rawRows: current.rawRows,
+          }
+          break
+        }
+        case 'NoData':
+          current = {
+            fields: [],
+            formats: [],
+            rows: current.rows,
+            rawRows: current.rawRows,
+          }
+          break
+        case 'DataRow':
+          this.decodeDataRow(
+            msg.columns,
+            current.fields,
+            current.formats,
+            rowMode,
+            current.rows,
+            current.rawRows,
+          )
+          break
+        case 'CommandComplete': {
+          const parsed = parseCommandCompleteTag(msg.tag)
+          results.push({
+            kind: 'ok',
+            result: {
+              command: parsed.command,
+              rowCount: parsed.rowCount,
+              fields: current.fields,
+              rows: current.rows,
+              rawRows: current.rawRows,
+            },
+          })
+          itemIndex += 1
+          current = initItem(itemIndex)
+          break
+        }
+        case 'EmptyQueryResponse':
+          results.push({
+            kind: 'ok',
+            result: {
+              command: '',
+              rowCount: null,
+              fields: [],
+              rows: [],
+              rawRows: [],
+            },
+          })
+          itemIndex += 1
+          current = initItem(itemIndex)
+          break
+        case 'ErrorResponse':
+          results.push({
+            kind: 'err',
+            error: pgDatabaseError(msg.fields),
+          })
+          aborted = true
+          itemIndex += 1
+          break
+        default:
+          throw pgProtocolError(
+            PG_ERR_UNEXPECTED_STATE,
+            `Unexpected message during pipeline execution: ${msg.kind}`,
+          )
+      }
+    }
+  }
+
+  private executePrepareDirect(
+    sql: string,
+    paramOids: readonly number[],
+    opts: QueryOptions | undefined,
+  ): Promise<PreparedStatement> {
+    return this.withCancellation(opts, async () => {
+      const sock = this.ensureReady()
+      const stmtName = this.preparedCache.nextStatementName()
+      const frames = this.drainPendingCloseFrames()
+      frames.push(
+        encodeParse(stmtName, sql, paramOids),
+        encodeDescribe('S', stmtName),
+        encodeSync(),
+      )
+      await this.writeBuffer(sock, concatChunks(frames))
+
+      let describedParamOids: readonly number[] = paramOids
+      let fields: readonly PgFieldDescription[] = []
+      let dbError: PgDatabaseError | undefined = undefined
+
+      while (true) {
+        const msg = await this.readNextMessage()
+        switch (msg.kind) {
+          case 'CloseComplete':
+          case 'ParseComplete':
+            break
+          case 'ParameterDescription':
+            describedParamOids = msg.oids
+            break
+          case 'RowDescription':
+            fields = msg.fields
+            break
+          case 'NoData':
+            fields = []
+            break
+          case 'ErrorResponse':
+            if (dbError === undefined) {
+              dbError = pgDatabaseError(msg.fields)
+            }
+            break
+          case 'ReadyForQuery': {
+            this._txStatus = msg.txStatus
+            if (dbError !== undefined) {
+              throw dbError
+            }
+            const resultFormats = computeResultFormats(fields, this.registry)
+            const self = this
+            let closedStmt = false
+
+            const handle: PreparedStatement = {
+              name: stmtName,
+              sql,
+              paramOids: describedParamOids,
+              fields,
+              execute(
+                execParams?: readonly PgParam[],
+                execOpts?: QueryOptions,
+              ): Promise<QueryResult> {
+                if (closedStmt) {
+                  return Promise.reject(
+                    pgConnectionError(
+                      PG_ERR_CLOSED,
+                      `Prepared statement '${stmtName}' has been closed`,
+                    ),
+                  )
+                }
+                if (execOpts?.signal !== undefined && execOpts.signal.aborted) {
+                  return Promise.reject(
+                    pgTimeoutError(
+                      PG_ERR_QUERY_CANCELED,
+                      'Query was canceled by AbortSignal',
+                      0,
+                    ),
+                  )
+                }
+                return self.runQueued(() =>
+                  self.withCancellation(execOpts, async () => {
+                    if (closedStmt) {
+                      throw pgConnectionError(
+                        PG_ERR_CLOSED,
+                        `Prepared statement '${stmtName}' has been closed`,
+                      )
+                    }
+                    const activeSock = self.ensureReady()
+                    const rowMode: PgRowMode = execOpts?.rowMode ?? 'both'
+                    const pList = execParams ?? []
+                    const paramFormats: PgFormatCode[] = []
+                    const paramBytes: (Uint8Array | null)[] = []
+                    for (let i = 0; i < pList.length; i++) {
+                      const p = pList[i]
+                      const targetOid = describedParamOids[i] ?? 0
+                      const encoded = self.registry.encodeParam(
+                        p === undefined ? null : p,
+                        targetOid,
+                        true,
+                      )
+                      paramFormats.push(encoded.format)
+                      paramBytes.push(encoded.bytes)
+                    }
+
+                    const execFrames = self.drainPendingCloseFrames()
+                    execFrames.push(
+                      encodeBind('', stmtName, paramFormats, paramBytes, resultFormats),
+                      encodeExecute('', 0),
+                      encodeSync(),
+                    )
+                    await self.writeBuffer(activeSock, concatChunks(execFrames))
+
+                    const rows: PgRow[] = []
+                    const rawRows: (readonly PgValue[])[] = []
+                    let command = ''
+                    let rowCount: number | null = null
+                    let execDbError: PgDatabaseError | undefined = undefined
+
+                    while (true) {
+                      const reply = await self.readNextMessage()
+                      switch (reply.kind) {
+                        case 'CloseComplete':
+                        case 'BindComplete':
+                          break
+                        case 'DataRow':
+                          self.decodeDataRow(
+                            reply.columns,
+                            fields,
+                            resultFormats,
+                            rowMode,
+                            rows,
+                            rawRows,
+                          )
+                          break
+                        case 'CommandComplete': {
+                          const parsed = parseCommandCompleteTag(reply.tag)
+                          command = parsed.command
+                          rowCount = parsed.rowCount
+                          break
+                        }
+                        case 'EmptyQueryResponse':
+                          command = ''
+                          rowCount = null
+                          break
+                        case 'ErrorResponse':
+                          if (execDbError === undefined) {
+                            execDbError = pgDatabaseError(reply.fields)
+                          }
+                          break
+                        case 'ReadyForQuery':
+                          self._txStatus = reply.txStatus
+                          if (execDbError !== undefined) {
+                            throw execDbError
+                          }
+                          return {
+                            command,
+                            rowCount,
+                            fields,
+                            rows,
+                            rawRows,
+                          }
+                        default:
+                          throw pgProtocolError(
+                            PG_ERR_UNEXPECTED_STATE,
+                            `Unexpected message during prepared statement execute: ${reply.kind}`,
+                          )
+                      }
+                    }
+                  }),
+                )
+              },
+              close(): Promise<void> {
+                if (closedStmt) {
+                  return Promise.resolve()
+                }
+                closedStmt = true
+                return self.runQueued(async () => {
+                  if (self.closed || self.fatalError !== undefined || self.socket === undefined) {
+                    return
+                  }
+                  const activeSock = self.ensureReady()
+                  const closeFrames = concatChunks([encodeClose('S', stmtName), encodeSync()])
+                  await self.writeBuffer(activeSock, closeFrames)
+                  let closeErr: PgDatabaseError | undefined = undefined
+                  while (true) {
+                    const reply = await self.readNextMessage()
+                    if (reply.kind === 'CloseComplete') {
+                      continue
+                    }
+                    if (reply.kind === 'ErrorResponse') {
+                      if (closeErr === undefined) {
+                        closeErr = pgDatabaseError(reply.fields)
+                      }
+                      continue
+                    }
+                    if (reply.kind === 'ReadyForQuery') {
+                      self._txStatus = reply.txStatus
+                      if (closeErr !== undefined) {
+                        throw closeErr
+                      }
+                      return
+                    }
+                    throw pgProtocolError(
+                      PG_ERR_UNEXPECTED_STATE,
+                      `Unexpected message while closing prepared statement: ${reply.kind}`,
+                    )
+                  }
+                })
+              },
+            }
+
+            return handle
+          }
+          default:
+            throw pgProtocolError(
+              PG_ERR_UNEXPECTED_STATE,
+              `Unexpected message during prepare(): ${msg.kind}`,
+            )
+        }
+      }
+    })
+  }
+
+  private writeFrames(chunks: readonly Uint8Array[]): Promise<void> {
+    const sock = this.ensureReady()
+    return this.writeBuffer(sock, concatChunks(chunks))
+  }
+
+  private writeBuffer(sock: Socket, buf: Uint8Array): Promise<void> {
+    if (buf.length === 0) {
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
+      const done = (err?: Error | null): void => {
+        if (settled) return
+        settled = true
+        if (err !== undefined && err !== null) {
+          reject(toPgError(err, PG_ERR_CONNECTION_DROPPED, 'Socket write failed'))
+        } else {
+          resolve()
+        }
+      }
+
+      try {
+        sock.cork()
+        sock.write(buf, undefined, done)
+      } catch (err) {
+        done(err instanceof Error ? err : new Error(String(err)))
+      } finally {
+        sock.uncork()
+      }
+    })
+  }
+
+  private readNextMessage(signal?: AbortSignal): Promise<BackendMessage> {
+    if (this.messageQueueHead < this.messageQueue.length) {
+      const msg = this.messageQueue[this.messageQueueHead]
+      this.messageQueueHead += 1
+      if (this.messageQueueHead >= this.messageQueue.length) {
+        this.messageQueue = []
+        this.messageQueueHead = 0
+      } else if (
+        this.messageQueueHead >= 64 &&
+        this.messageQueueHead * 2 >= this.messageQueue.length
+      ) {
+        this.messageQueue = this.messageQueue.slice(this.messageQueueHead)
+        this.messageQueueHead = 0
+      }
+      if (msg !== undefined) {
+        return Promise.resolve(msg)
+      }
+    }
+
+    if (this.fatalError !== undefined) {
+      return Promise.reject(this.fatalError)
+    }
+    if (this.closed) {
+      return Promise.reject(pgConnectionError(PG_ERR_CLOSED, 'Client is closed'))
+    }
+    if (signal !== undefined && signal.aborted) {
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Read was canceled by AbortSignal', 0),
+      )
+    }
+    if (this.pendingWaiter !== undefined) {
+      return Promise.reject(
+        pgProtocolError(PG_ERR_UNEXPECTED_STATE, 'Concurrent readNextMessage() call detected'),
+      )
+    }
+
+    return new Promise<BackendMessage>((resolve, reject) => {
+      let abortListener: (() => void) | undefined = undefined
+      const cleanup = (): void => {
+        if (signal !== undefined && abortListener !== undefined) {
+          signal.removeEventListener('abort', abortListener)
+          abortListener = undefined
+        }
+      }
+
+      const waiter: MessageWaiter = {
+        resolve: (msg: BackendMessage): void => {
+          cleanup()
+          resolve(msg)
+        },
+        reject: (err: Error): void => {
+          cleanup()
+          reject(err)
+        },
+        cleanup,
+      }
+
+      if (signal !== undefined) {
+        abortListener = (): void => {
+          if (this.pendingWaiter === waiter) {
+            this.pendingWaiter = undefined
+          }
+          cleanup()
+          reject(pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Read was canceled by AbortSignal', 0))
+        }
+        signal.addEventListener('abort', abortListener, { once: true })
+      }
+
+      this.pendingWaiter = waiter
+    })
+  }
+
+  private onSocketData(chunk: Buffer | string): void {
+    try {
+      const bytes = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      this.decoder.push(bytes)
+      while (true) {
+        const msg = this.decoder.nextMessage()
+        if (msg === null) {
+          break
+        }
+        if (msg.kind === 'NoticeResponse') {
+          for (const listener of this.noticeListeners) {
+            try {
+              listener(msg.fields)
+            } catch {
+              // Listener errors must not corrupt wire framing
+            }
+          }
+          continue
+        }
+        if (msg.kind === 'NotificationResponse') {
+          const event = {
+            processId: msg.processId,
+            channel: msg.channel,
+            payload: msg.payload,
+          }
+          for (const listener of this.notificationListeners) {
+            try {
+              listener(event)
+            } catch {
+              // Listener errors must not corrupt wire framing
+            }
+          }
+          continue
+        }
+        if (msg.kind === 'ParameterStatus') {
+          this._parameterStatuses.set(msg.name, msg.value)
+          continue
+        }
+
+        const waiter = this.pendingWaiter
+        if (waiter !== undefined) {
+          this.pendingWaiter = undefined
+          waiter.resolve(msg)
+        } else {
+          this.messageQueue.push(msg)
+        }
+      }
+    } catch (err) {
+      const pgErr = toPgError(err, PG_ERR_CONNECTION_DROPPED, 'Wire decode failure')
+      this.failConnection(pgErr)
+    }
+  }
+
+  private onSocketError(err: Error): void {
+    if (this.closed) {
+      return
+    }
+    const pgErr = toPgError(err, PG_ERR_CONNECTION_DROPPED, 'PostgreSQL connection error')
+    this.failConnection(pgErr)
+  }
+
+  private onSocketClose(): void {
+    if (this.closed) {
+      return
+    }
+    const pgErr = pgConnectionError(
+      PG_ERR_CONNECTION_DROPPED,
+      'PostgreSQL connection closed unexpectedly',
+    )
+    this.failConnection(pgErr)
+  }
+
+  private failConnection(err: PgError): void {
+    if (this.fatalError === undefined) {
+      this.fatalError = err
+    }
+    this.closed = true
+    const waiter = this.pendingWaiter
+    if (waiter !== undefined) {
+      this.pendingWaiter = undefined
+      waiter.reject(this.fatalError)
+    } else {
+      for (const listener of this.errorListeners) {
+        try {
+          listener(this.fatalError)
+        } catch {
+          // Ignore listener exceptions
+        }
+      }
+    }
+
+    const sock = this.socket
+    if (sock !== undefined) {
+      this.detachSocketListeners(sock)
+      this.socket = undefined
+      if (!sock.destroyed) {
+        sock.destroy()
+      }
+    }
+  }
+
+  private rejectPendingWaiter(err: Error): void {
+    const waiter = this.pendingWaiter
+    if (waiter !== undefined) {
+      this.pendingWaiter = undefined
+      waiter.reject(err)
+    }
+  }
+
+  private detachSocketListeners(sock: Socket): void {
+    sock.off('data', this.handleSocketData)
+    sock.off('error', this.handleSocketError)
+    sock.off('close', this.handleSocketClose)
+  }
+}
