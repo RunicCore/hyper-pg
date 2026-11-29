@@ -769,6 +769,11 @@ export class PgClient {
     }
   }
 
+  clearPreparedCache(): void {
+    this.preparedCache.clear()
+    this.pendingCloseStatements.length = 0
+  }
+
   async withExclusiveSession<T>(fn: (session: PgExclusiveSession) => Promise<T>): Promise<T> {
     const acquired = await this.acquireExclusiveSession()
     try {

@@ -23,6 +23,13 @@ import {
   pgConnectionError,
   pgTimeoutError,
 } from '../errors.ts'
+import {
+  runTransaction,
+  runTransactionWithRetry,
+  type PgTransaction,
+  type TransactionOptions,
+  type TransactionRetryOptions,
+} from '../features/transaction.ts'
 import type { PgParam } from '../types/values.ts'
 import { connectWithHa, type HostConnector } from './ha.ts'
 
@@ -256,6 +263,39 @@ export class PgPool {
     }
   }
 
+  async transaction<T>(
+    fn: (tx: PgTransaction) => Promise<T>,
+    opts?: TransactionOptions,
+  ): Promise<T> {
+    const acquireOpts: AcquireOptions | undefined =
+      opts?.signal !== undefined ? { signal: opts.signal } : undefined
+    const borrowed = await this.acquire(acquireOpts)
+    try {
+      return await runTransaction(borrowed.client, fn, opts)
+    } finally {
+      borrowed.release()
+    }
+  }
+
+  transactionWithRetry<T>(
+    fn: (tx: PgTransaction) => Promise<T>,
+    opts?: TransactionRetryOptions,
+  ): Promise<T> {
+    const acquireOpts: AcquireOptions | undefined =
+      opts?.signal !== undefined ? { signal: opts.signal } : undefined
+    return runTransactionWithRetry(
+      async () => {
+        const borrowed = await this.acquire(acquireOpts)
+        return {
+          client: borrowed.client,
+          release: (): void => borrowed.release(),
+        }
+      },
+      fn,
+      opts,
+    )
+  }
+
   async registerTypes(typeNames: readonly string[]): Promise<void> {
     if (this.closed) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Pool is closed')
@@ -453,6 +493,7 @@ export class PgPool {
       }
       if (resetMode === 'discard-all') {
         await entry.client.simple('DISCARD ALL')
+        entry.client.clearPreparedCache()
       } else if (resetMode === 'reset-all') {
         await entry.client.simple('RESET ALL')
       }
