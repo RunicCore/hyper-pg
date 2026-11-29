@@ -41,14 +41,32 @@
     "test:conformance": "node --test \"test/conformance/libpq-uri.test.ts\" \"test/conformance/wire-fuzz.test.ts\" \"test/conformance/pipeline.test.ts\"",
     "test:integration": "node --test \"test/integration/**/*.test.ts\""
   },
-  "dependencies": {
+  "peerDependencies": {
+    "@hyperts/di": ">=0.0.0",
+    "@hyperts/schema": ">=0.0.0",
+    "@hyperts/sys": ">=0.0.0",
+    "@hyperts/threads": ">=0.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@hyperts/di": {
+      "optional": true
+    },
+    "@hyperts/schema": {
+      "optional": true
+    },
+    "@hyperts/sys": {
+      "optional": true
+    },
+    "@hyperts/threads": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
     "@hyperts/compiler": "file:../hyperts/packages/compiler",
     "@hyperts/di": "file:../hyperts/packages/di",
     "@hyperts/schema": "file:../hyperts/packages/schema",
     "@hyperts/sys": "file:../hyperts/packages/sys",
-    "@hyperts/threads": "file:../hyperts/packages/threads"
-  },
-  "devDependencies": {
+    "@hyperts/threads": "file:../hyperts/packages/threads",
     "@types/node": "24.19.2",
     "typescript": "7.1.0-beta"
   }
