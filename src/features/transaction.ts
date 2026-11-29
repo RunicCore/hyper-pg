@@ -144,44 +144,44 @@ export class PgTransaction {
     this.active = false
   }
 
-  query(
+  async query(
     sql: string,
     params?: readonly PgParam[],
     opts?: QueryOptions,
   ): Promise<QueryResult> {
     this.assertActive()
-    return this.session.query(sql, params, opts)
+    return await this.session.query(sql, params, opts)
   }
 
-  simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
+  async simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
     this.assertActive()
-    return this.session.simple(sql, opts)
+    return await this.session.simple(sql, opts)
   }
 
-  pipeline(
+  async pipeline(
     items: readonly PipelineItem[],
     opts?: QueryOptions,
   ): Promise<readonly PipelineItemResult[]> {
     this.assertActive()
-    return this.session.pipeline(items, opts)
+    return await this.session.pipeline(items, opts)
   }
 
-  cursor(
+  async cursor(
     sql: string,
     params: readonly PgParam[] | undefined,
     opts: CursorOptions,
   ): Promise<PgCursor> {
     this.assertActive()
-    return openCursor(this.session, () => this.active, sql, params ?? [], opts)
+    return await openCursor(this.session, () => this.active, sql, params ?? [], opts)
   }
 
-  copyIn(
+  async copyIn(
     sql: string,
     chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
     opts?: CopyInOptions,
   ): Promise<CopyInResult> {
     this.assertActive()
-    return copyInOnSession(this.session, sql, chunks, opts)
+    return await copyInOnSession(this.session, sql, chunks, opts)
   }
 
   copyOut(sql: string, opts?: CopyOutOptions): AsyncIterable<Uint8Array> {

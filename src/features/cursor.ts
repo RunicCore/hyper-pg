@@ -39,36 +39,17 @@ export interface CursorOptions {
   readonly signal?: AbortSignal | undefined
 }
 
-class CursorAsyncIterator implements AsyncIterableIterator<readonly PgRow[]> {
-  private readonly cursor: PgCursor
-
-  constructor(cursor: PgCursor) {
-    this.cursor = cursor
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<readonly PgRow[]> {
-    return this
-  }
-
-  async next(): Promise<IteratorResult<readonly PgRow[]>> {
-    if (this.cursor.isExhausted || this.cursor.isClosed) {
-      return { value: undefined, done: true }
+async function* iterateCursor(cursor: PgCursor): AsyncIterableIterator<readonly PgRow[]> {
+  try {
+    while (!cursor.isExhausted && !cursor.isClosed) {
+      const rows = await cursor.read()
+      if (rows.length === 0 && (cursor.isExhausted || cursor.isClosed)) {
+        return
+      }
+      yield rows
     }
-    const rows = await this.cursor.read()
-    if (rows.length === 0 && (this.cursor.isExhausted || this.cursor.isClosed)) {
-      return { value: undefined, done: true }
-    }
-    return { value: rows, done: false }
-  }
-
-  async return(): Promise<IteratorResult<readonly PgRow[]>> {
-    await this.cursor.close()
-    return { value: undefined, done: true }
-  }
-
-  async throw(err?: unknown): Promise<IteratorResult<readonly PgRow[]>> {
-    await this.cursor.close()
-    throw err
+  } finally {
+    await cursor.close()
   }
 }
 
@@ -327,7 +308,7 @@ export class PgCursor {
   }
 
   [Symbol.asyncIterator](): AsyncIterableIterator<readonly PgRow[]> {
-    return new CursorAsyncIterator(this)
+    return iterateCursor(this)
   }
 
   private assertOwnerOpen(): void {

@@ -58,52 +58,17 @@ interface ListenerIterWaiter {
   readonly reject: (err: Error) => void
 }
 
-class ListenerEventIterator implements AsyncIterableIterator<ListenerEvent> {
-  private readonly owner: PgListener
-  private closed = false
-
-  constructor(owner: PgListener) {
-    this.owner = owner
-    this.owner._registerIterator()
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<ListenerEvent> {
-    return this
-  }
-
-  next(): Promise<IteratorResult<ListenerEvent>> {
-    if (this.closed) {
-      return Promise.resolve({ value: undefined, done: true })
+async function* iterateListenerEvents(owner: PgListener): AsyncIterableIterator<ListenerEvent> {
+  try {
+    while (true) {
+      const step = await owner._nextIteratorEvent()
+      if (step.done) {
+        return
+      }
+      yield step.value
     }
-    return this.owner._nextIteratorEvent()
-  }
-
-  return(): Promise<IteratorResult<ListenerEvent>> {
-    if (!this.closed) {
-      this.closed = true
-      this.owner._unregisterIterator()
-    }
-    return Promise.resolve({ value: undefined, done: true })
-  }
-
-  throw(err?: unknown): Promise<IteratorResult<ListenerEvent>> {
-    if (!this.closed) {
-      this.closed = true
-      this.owner._unregisterIterator()
-    }
-    return Promise.reject(err)
-  }
-}
-
-class ListenerEventIterable implements AsyncIterable<ListenerEvent> {
-  private readonly owner: PgListener
-
-  constructor(owner: PgListener) {
-    this.owner = owner
-  }
-
-  [Symbol.asyncIterator](): AsyncIterableIterator<ListenerEvent> {
-    return new ListenerEventIterator(this.owner)
+  } finally {
+    owner._unregisterIterator()
   }
 }
 
@@ -272,8 +237,9 @@ export class PgListener {
     await active.query('SELECT pg_notify($1, $2)', [channel, payload])
   }
 
-  events(): AsyncIterable<ListenerEvent> {
-    return new ListenerEventIterable(this)
+  events(): AsyncIterableIterator<ListenerEvent> {
+    this._registerIterator()
+    return iterateListenerEvents(this)
   }
 
   async close(): Promise<void> {
