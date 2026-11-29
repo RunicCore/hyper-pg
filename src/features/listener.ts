@@ -2,7 +2,7 @@
 // safe 63-byte quoted identifiers, and separate zero-allocation callback vs. bounded iterator delivery.
 // Zero module-level heap state; strict HyperTS & Node 24+ compatible.
 
-import { PgClient } from '../client/client.ts'
+import type { PgClient } from '../client/client.ts'
 import type {
   ErrorListener,
   NotificationEvent,
@@ -23,6 +23,7 @@ import {
   pgProtocolError,
 } from '../errors.ts'
 import { quoteIdentifier } from '../ident.ts'
+import { connectWithHa } from '../pool/ha.ts'
 
 const DEFAULT_LISTENER_MAX_BUFFER = 1024
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 100
@@ -212,8 +213,7 @@ export class PgListener {
     if (this.client !== undefined && this.client.isConnected) {
       return
     }
-    const fresh = new PgClient(this.clientConfig)
-    await fresh.connect(0, signal)
+    const fresh = await connectWithHa(this.clientConfig, signal)
     this.attachClient(fresh)
   }
 
@@ -436,9 +436,9 @@ export class PgListener {
           return
         }
 
-        const fresh = new PgClient(this.clientConfig)
+        let fresh: PgClient | undefined = undefined
         try {
-          await fresh.connect(0)
+          fresh = await connectWithHa(this.clientConfig)
           if (this.closed) {
             fresh.destroy()
             return
@@ -468,7 +468,9 @@ export class PgListener {
           }
           return
         } catch (err) {
-          fresh.destroy()
+          if (fresh !== undefined) {
+            fresh.destroy()
+          }
           if (!this.closed) {
             this.emitError(toPgConnectionError(err, 'PgListener reconnect attempt failed'))
           }

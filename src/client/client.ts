@@ -1142,8 +1142,6 @@ export class PgClient {
     const cacheKey = cacheEnabled ? buildStatementCacheKey(sql, inferredOids) : ''
     const cached = cacheEnabled ? this.preparedCache.get(cacheKey) : undefined
 
-    const frames = this.drainPendingCloseFrames()
-
     if (cached !== undefined) {
       // Cache hit: 1-RTT binary parameters + per-column binary/text result formats
       const paramFormats: PgFormatCode[] = []
@@ -1156,6 +1154,7 @@ export class PgClient {
         paramBytes.push(encoded.bytes)
       }
 
+      const frames = this.drainPendingCloseFrames()
       frames.push(
         encodeBind('', cached.name, paramFormats, paramBytes, cached.resultFormats),
         encodeExecute('', 0),
@@ -1239,7 +1238,6 @@ export class PgClient {
     }
 
     // Cache miss (or unnamed mode): 1-RTT safe text execution
-    const stmtName = cacheEnabled ? this.preparedCache.nextStatementName() : ''
     const paramFormats: PgFormatCode[] = []
     const paramBytes: (Uint8Array | null)[] = []
     for (let i = 0; i < params.length; i++) {
@@ -1250,6 +1248,8 @@ export class PgClient {
       paramBytes.push(encoded.bytes)
     }
 
+    const stmtName = cacheEnabled ? this.preparedCache.nextStatementName() : ''
+    const frames = this.drainPendingCloseFrames()
     frames.push(
       encodeParse(stmtName, sql, inferredOids),
       encodeDescribe('S', stmtName),

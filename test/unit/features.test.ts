@@ -8,10 +8,12 @@ import {
   PG_ERR_INT8_OVERFLOW,
   PG_ERR_INVALID_CONFIG,
   PG_ERR_MALFORMED_VALUE,
+  PG_ERR_QUERY_CANCELED,
   PG_ERR_UNEXPECTED_STATE,
   PgConnectionError,
   PgDatabaseError,
   PgProtocolError,
+  PgTimeoutError,
 } from '../../src/errors.ts'
 import { copyIn, copyOut } from '../../src/features/copy.ts'
 import { PgListener, type ListenerEvent } from '../../src/features/listener.ts'
@@ -1367,6 +1369,77 @@ describe('PgCopy COPY IN and COPY OUT streaming', () => {
       await server.close()
     }
   })
+
+  it('copyIn aborts immediately with PG_ERR_QUERY_CANCELED (3004) and sends CopyFail+Sync while iter.next() is pending', async () => {
+    let sawCopyFail = false
+    let sawSyncAfterFail = false
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'P') {
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'B') {
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'E') {
+            sock.write(msgCopyInResponse(0))
+          } else if (msg.tag === 'f') {
+            sawCopyFail = true
+            sock.write(msgError('57014', 'COPY failed by client abort'))
+          } else if (msg.tag === 'S') {
+            if (sawCopyFail) {
+              sawSyncAfterFail = true
+            }
+            sock.write(msgReadyForQuery('I'))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+    })
+
+    const ac = new AbortController()
+    const stalledAsyncIterable: AsyncIterable<Uint8Array> = {
+      [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+        return {
+          next(): Promise<IteratorResult<Uint8Array>> {
+            return new Promise<IteratorResult<Uint8Array>>(() => {
+              // Intentionally never resolves
+            })
+          },
+        }
+      },
+    }
+
+    try {
+      setTimeout(() => ac.abort(), 20)
+      await assert.rejects(
+        () => copyIn(client, 'COPY items FROM STDIN', stalledAsyncIterable, { signal: ac.signal }),
+        (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
+      )
+      assert.equal(sawCopyFail, true)
+      assert.equal(sawSyncAfterFail, true)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1582,6 +1655,67 @@ describe('PgListener dedicated LISTEN/NOTIFY, quoting, overflow policies & recon
       await dropListener.close()
       await errListener.close()
       await server.close()
+    }
+  })
+
+  it('connects to live host via connectWithHa when first host in multi-host config is unreachable', async () => {
+    const deadServer = createServer()
+    await new Promise<void>((resolve, reject) => {
+      deadServer.once('error', reject)
+      deadServer.listen(0, '127.0.0.1', () => {
+        deadServer.off('error', reject)
+        resolve()
+      })
+    })
+    const deadAddr = deadServer.address()
+    if (typeof deadAddr !== 'object' || deadAddr === null) {
+      deadServer.close()
+      throw new Error('Expected AddressInfo for dead port allocation')
+    }
+    const deadPort = deadAddr.port
+    await new Promise<void>((resolve) => deadServer.close(() => resolve()))
+
+    const simpleSqls: string[] = []
+    const liveServer = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'Q') {
+            simpleSqls.push(readCStringAt(msg.payload, 0).value)
+            sock.write(concatChunks([msgCommandComplete('LISTEN'), msgReadyForQuery('I')]))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const listener = new PgListener({
+      hosts: [
+        { kind: 'tcp', host: '127.0.0.1', port: deadPort },
+        { kind: 'tcp', host: '127.0.0.1', port: liveServer.port },
+      ],
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      reconnect: false,
+    })
+
+    try {
+      await listener.connect()
+      assert.equal(listener.isConnected, true)
+      await listener.listen('ha_events')
+      assert.deepEqual(simpleSqls, ['LISTEN "ha_events"'])
+    } finally {
+      await listener.close()
+      await liveServer.close()
     }
   })
 })
