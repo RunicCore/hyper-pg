@@ -147,8 +147,8 @@ await pool.close(5_000) // drainTimeoutMs (default 5000)
 | Mode | Selection Rule |
 | --- | --- |
 | `'any'` | First reachable host. |
-| `'read-write'` | `default_transaction_read_only === 'off'` (via PG 14+ `ParameterStatus`, else `SHOW transaction_read_only`). |
-| `'read-only'` | `default_transaction_read_only === 'on'`. |
+| `'read-write'` | `in_hot_standby === 'off'` and `default_transaction_read_only === 'off'` (via PG 14+ `ParameterStatus`, else `SHOW transaction_read_only` is `'off'`). |
+| `'read-only'` | `in_hot_standby === 'on'` or `default_transaction_read_only === 'on'` (via PG 14+ `ParameterStatus`, else `SHOW transaction_read_only` is `'on'`). |
 | `'primary'` | `in_hot_standby === 'off'` (via PG 14+ `ParameterStatus`, else `SELECT pg_is_in_recovery()` is `false`). |
 | `'standby'` | `in_hot_standby === 'on'` (or `pg_is_in_recovery() === true`). |
 | `'prefer-standby'` | Pass 1 tries all hosts as `'standby'`; Pass 2 falls back to `'any'`. |

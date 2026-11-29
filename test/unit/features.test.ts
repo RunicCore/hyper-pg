@@ -5,6 +5,7 @@ import { PgClient } from '../../src/client/client.ts'
 import type { NotificationEvent } from '../../src/client/types.ts'
 import {
   PG_ERR_CLOSED,
+  PG_ERR_INT8_OVERFLOW,
   PG_ERR_INVALID_CONFIG,
   PG_ERR_MALFORMED_VALUE,
   PG_ERR_UNEXPECTED_STATE,
@@ -21,7 +22,7 @@ import {
   runTransaction,
   runTransactionWithRetry,
 } from '../../src/features/transaction.ts'
-import { OID_INT4, OID_TEXT } from '../../src/types/oids.ts'
+import { OID_INT4, OID_INT8, OID_TEXT } from '../../src/types/oids.ts'
 import { concatChunks } from '../../src/wire/encoder.ts'
 import type { PgFormatCode, PgTxStatus } from '../../src/wire/messages.ts'
 
@@ -879,6 +880,221 @@ describe('PgCursor named portal streaming & error recovery', () => {
         (err: unknown) => err instanceof PgDatabaseError && err.sqlState === '22012',
       )
       assert.equal(closeCalls.length, 0)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('readBatch drains batch, closes/syncs portal on int8AsNumber overflow (2004), and leaves connection healthy', async () => {
+    const closeCalls: { readonly target: string; readonly name: string }[] = []
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      let txStatus: PgTxStatus = 'I'
+      let currentSql = ''
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'S') {
+            sock.write(msgReadyForQuery(txStatus))
+          } else if (msg.tag === 'H') {
+            // Flush
+          } else if (msg.tag === 'P') {
+            currentSql = parseParseSql(msg.payload)
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'B') {
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'D') {
+            const target = String.fromCharCode(msg.payload[0] ?? 0)
+            if (target === 'P') {
+              sock.write(msgRowDescription([{ name: 'big', typeOid: OID_INT8, format: 0 }]))
+            } else if (currentSql === 'SELECT 1') {
+              sock.write(
+                concatChunks([
+                  msgParameterDescription([]),
+                  msgRowDescription([{ name: 'ok', typeOid: OID_INT4, format: 0 }]),
+                ]),
+              )
+            } else {
+              sock.write(concatChunks([msgParameterDescription([]), msgNoData()]))
+            }
+          } else if (msg.tag === 'E') {
+            const exec = parseExecutePayload(msg.payload)
+            if (exec.portal === '') {
+              if (currentSql.startsWith('BEGIN')) txStatus = 'T'
+              if (currentSql === 'COMMIT' || currentSql === 'ROLLBACK') txStatus = 'I'
+              if (currentSql === 'SELECT 1') {
+                sock.write(
+                  concatChunks([msgDataRow([utf8('1')]), msgCommandComplete('SELECT 1')]),
+                )
+              } else {
+                sock.write(msgCommandComplete(currentSql))
+              }
+            } else {
+              sock.write(
+                concatChunks([
+                  msgDataRow([utf8('9007199254740993')]),
+                  msgDataRow([utf8('42')]),
+                  msgPortalSuspended(),
+                ]),
+              )
+            }
+          } else if (msg.tag === 'C') {
+            closeCalls.push(parseClosePayload(msg.payload))
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+      int8AsNumber: true,
+    })
+
+    try {
+      await runTransaction(client, async (tx) => {
+        const cur = await tx.cursor('SELECT big FROM items', [], { batchSize: 2 })
+        await assert.rejects(
+          () => cur.readBatch(),
+          (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INT8_OVERFLOW,
+        )
+        assert.equal(cur.isClosed, true)
+        assert.equal(closeCalls.length, 1)
+        assert.equal(closeCalls[0]?.target, 'P')
+
+        const ok = await tx.query('SELECT 1')
+        assert.equal(ok.rows[0]?.get('ok'), 1)
+      })
+
+      const afterTx = await client.query('SELECT 1')
+      assert.equal(afterTx.rows[0]?.get('ok'), 1)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('updates tx.txStatus and client.txStatus to E immediately after tx.cursor() or tx.copyIn() receives ErrorResponse + ReadyForQuery(E)', async () => {
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      let txStatus: PgTxStatus = 'I'
+      let currentSql = ''
+      let inError = false
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'S') {
+            inError = false
+            sock.write(msgReadyForQuery(txStatus))
+          } else if (msg.tag === 'H') {
+            // Flush
+          } else if (inError) {
+            continue
+          } else if (msg.tag === 'P') {
+            currentSql = parseParseSql(msg.payload)
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'B') {
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'D') {
+            const target = String.fromCharCode(msg.payload[0] ?? 0)
+            if (target === 'P') {
+              sock.write(msgRowDescription([{ name: 'id', typeOid: OID_INT4, format: 0 }]))
+            } else {
+              sock.write(concatChunks([msgParameterDescription([]), msgNoData()]))
+            }
+          } else if (msg.tag === 'E') {
+            const exec = parseExecutePayload(msg.payload)
+            if (exec.portal !== '') {
+              inError = true
+              txStatus = 'E'
+              sock.write(msgError('22012', 'cursor boom'))
+            } else if (currentSql.startsWith('COPY')) {
+              sock.write(msgCopyInResponse(0))
+            } else if (currentSql.startsWith('BEGIN')) {
+              txStatus = 'T'
+              sock.write(msgCommandComplete('BEGIN'))
+            } else if (currentSql === 'ROLLBACK') {
+              txStatus = 'I'
+              sock.write(msgCommandComplete('ROLLBACK'))
+            } else {
+              sock.write(msgCommandComplete(currentSql))
+            }
+          } else if (msg.tag === 'd') {
+            inError = true
+            txStatus = 'E'
+            sock.write(msgError('22P02', 'copy boom'))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+
+    try {
+      // 1. tx.cursor() error updates tx.txStatus and client.txStatus immediately to 'E'
+      await assert.rejects(
+        () =>
+          runTransaction(client, async (tx) => {
+            const cur = await tx.cursor('SELECT id FROM items', [], { batchSize: 2 })
+            try {
+              await cur.read()
+            } catch (err) {
+              assert.equal(tx.txStatus, 'E')
+              assert.equal(client.txStatus, 'E')
+              throw err
+            }
+          }),
+        (err: unknown) => err instanceof PgDatabaseError && err.sqlState === '22012',
+      )
+      assert.equal(client.txStatus, 'I')
+
+      // 2. tx.copyIn() error updates tx.txStatus and client.txStatus immediately to 'E'
+      await assert.rejects(
+        () =>
+          runTransaction(client, async (tx) => {
+            try {
+              await tx.copyIn('COPY items FROM STDIN', [utf8('bad\n')])
+            } catch (err) {
+              assert.equal(tx.txStatus, 'E')
+              assert.equal(client.txStatus, 'E')
+              throw err
+            }
+          }),
+        (err: unknown) => err instanceof PgDatabaseError && err.sqlState === '22P02',
+      )
+      assert.equal(client.txStatus, 'I')
     } finally {
       await client.close()
       await server.close()

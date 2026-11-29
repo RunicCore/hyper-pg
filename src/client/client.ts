@@ -19,6 +19,7 @@ import {
   PG_ERR_CONNECTION_DROPPED,
   PG_ERR_CONNECT_TIMEOUT,
   PG_ERR_INVALID_CONFIG,
+  PG_ERR_MALFORMED_VALUE,
   PG_ERR_QUERY_CANCELED,
   PG_ERR_QUERY_TIMEOUT,
   PG_ERR_UNEXPECTED_STATE,
@@ -312,6 +313,8 @@ export class PgClient {
   private fatalError: PgError | undefined = undefined
   private connected = false
   private closed = false
+  private closing = false
+  private closePromise: Promise<void> | undefined = undefined
   private _txStatus: PgTxStatus = 'I'
   private _backendPid: number | undefined = undefined
   private _backendSecretKey: number | undefined = undefined
@@ -656,6 +659,9 @@ export class PgClient {
     if (opts?.signal !== undefined && opts.signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
     }
+    if (this.closed || this.closing) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
+    }
     const release = await this.acquireQueueTurn()
     try {
       return await this.executeQueryDirect(sql, params ?? [], opts)
@@ -667,6 +673,9 @@ export class PgClient {
   async simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
+    }
+    if (this.closed || this.closing) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
     const release = await this.acquireQueueTurn()
     try {
@@ -682,6 +691,9 @@ export class PgClient {
   ): Promise<readonly PipelineItemResult[]> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Pipeline was canceled by AbortSignal', 0)
+    }
+    if (this.closed || this.closing) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
     if (items.length === 0) {
       return []
@@ -701,6 +713,9 @@ export class PgClient {
   ): Promise<PreparedStatement> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Prepare was canceled by AbortSignal', 0)
+    }
+    if (this.closed || this.closing) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
     const release = await this.acquireQueueTurn()
     try {
@@ -743,6 +758,9 @@ export class PgClient {
   }
 
   async acquireExclusiveSession(): Promise<AcquiredExclusiveSession> {
+    if (this.closed || this.closing) {
+      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
+    }
     const release = await this.acquireQueueTurn()
     try {
       this.ensureReady()
@@ -793,68 +811,75 @@ export class PgClient {
     await sendCancelRequest(target, pid, secret, this.config.cancelGraceMs)
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
     if (this.closed) {
-      return
+      return Promise.resolve()
     }
-    // Wait for any already-queued operations to settle before terminating
-    try {
-      await this.queueTail
-    } catch {
-      // Individual operation callers already received their errors
+    if (this.closePromise !== undefined) {
+      return this.closePromise
     }
-    if (this.closed) {
-      return
-    }
-    this.closed = true
-    const closedErr = pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
-    if (this.fatalError === undefined) {
-      this.fatalError = closedErr
-    }
-    this.rejectPendingWaiter(closedErr)
-
-    const sock = this.socket
-    if (sock === undefined) {
-      return
-    }
-
-    this.detachSocketListeners(sock)
-    this.socket = undefined
-
-    if (sock.destroyed) {
-      return
-    }
-
-    await new Promise<void>((resolve) => {
-      let settled = false
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        sock.off('close', onDone)
-        sock.off('error', onDone)
-        sock.destroy()
-        resolve()
-      }
-      const onDone = (): void => {
-        finish()
-      }
-      const timer = setTimeout(finish, CLOSE_DRAIN_TIMEOUT_MS)
-      sock.once('close', onDone)
-      sock.once('error', onDone)
-
+    this.closing = true
+    this.closePromise = (async (): Promise<void> => {
+      // Wait for any already-queued operations to settle before terminating
       try {
-        sock.cork()
-        sock.write(encodeTerminate(), undefined, () => {
-          sock.once('finish', onDone)
-          sock.end()
-        })
+        await this.queueTail
       } catch {
-        finish()
-      } finally {
-        sock.uncork()
+        // Individual operation callers already received their errors
       }
-    })
+      if (this.closed) {
+        return
+      }
+      this.closed = true
+      const closedErr = pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
+      if (this.fatalError === undefined) {
+        this.fatalError = closedErr
+      }
+      this.rejectPendingWaiter(closedErr)
+
+      const sock = this.socket
+      if (sock === undefined) {
+        return
+      }
+
+      this.detachSocketListeners(sock)
+      this.socket = undefined
+
+      if (sock.destroyed) {
+        return
+      }
+
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const finish = (): void => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          sock.off('close', onDone)
+          sock.off('error', onDone)
+          sock.destroy()
+          resolve()
+        }
+        const onDone = (): void => {
+          finish()
+        }
+        const timer = setTimeout(finish, CLOSE_DRAIN_TIMEOUT_MS)
+        sock.once('close', onDone)
+        sock.once('error', onDone)
+
+        try {
+          sock.cork()
+          sock.write(encodeTerminate(), undefined, () => {
+            sock.once('finish', onDone)
+            sock.end()
+          })
+        } catch {
+          finish()
+        } finally {
+          sock.uncork()
+        }
+      })
+    })()
+    return this.closePromise
   }
 
   destroy(err?: Error): void {
@@ -909,7 +934,7 @@ export class PgClient {
     if (this.fatalError !== undefined) {
       throw this.fatalError
     }
-    if (this.closed) {
+    if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
     if (!this.connected || this.socket === undefined) {
@@ -1143,6 +1168,7 @@ export class PgClient {
       let command = ''
       let rowCount: number | null = null
       let dbError: PgDatabaseError | undefined = undefined
+      let decodeError: unknown = undefined
 
       while (true) {
         const msg = await this.readNextMessage()
@@ -1151,14 +1177,20 @@ export class PgClient {
           case 'BindComplete':
             break
           case 'DataRow':
-            this.decodeDataRow(
-              msg.columns,
-              cached.fields,
-              cached.resultFormats,
-              rowMode,
-              rows,
-              rawRows,
-            )
+            if (decodeError === undefined && dbError === undefined) {
+              try {
+                this.decodeDataRow(
+                  msg.columns,
+                  cached.fields,
+                  cached.resultFormats,
+                  rowMode,
+                  rows,
+                  rawRows,
+                )
+              } catch (err) {
+                decodeError = err
+              }
+            }
             break
           case 'CommandComplete': {
             const parsed = parseCommandCompleteTag(msg.tag)
@@ -1178,16 +1210,17 @@ export class PgClient {
           case 'ReadyForQuery':
             this._txStatus = msg.txStatus
             if (dbError !== undefined) {
-              if (
-                dbError.code === PG_ERR_CACHED_PLAN_INVALIDATED &&
-                this._txStatus === 'I' &&
-                !isRetry
-              ) {
+              if (dbError.code === PG_ERR_CACHED_PLAN_INVALIDATED) {
                 this.preparedCache.deleteByKey(cacheKey)
                 this.pendingCloseStatements.push(cached.name)
-                return this.executeExtendedOnce(sql, params, opts, true)
+                if (this._txStatus === 'I' && !isRetry) {
+                  return this.executeExtendedOnce(sql, params, opts, true)
+                }
               }
               throw dbError
+            }
+            if (decodeError !== undefined) {
+              throw decodeError
             }
             return {
               command,
@@ -1235,6 +1268,7 @@ export class PgClient {
     let command = ''
     let rowCount: number | null = null
     let dbError: PgDatabaseError | undefined = undefined
+    let decodeError: unknown = undefined
 
     while (true) {
       const msg = await this.readNextMessage()
@@ -1262,7 +1296,13 @@ export class PgClient {
           textFormats = []
           break
         case 'DataRow':
-          this.decodeDataRow(msg.columns, fields, textFormats, rowMode, rows, rawRows)
+          if (decodeError === undefined && dbError === undefined) {
+            try {
+              this.decodeDataRow(msg.columns, fields, textFormats, rowMode, rows, rawRows)
+            } catch (err) {
+              decodeError = err
+            }
+          }
           break
         case 'CommandComplete': {
           const parsed = parseCommandCompleteTag(msg.tag)
@@ -1303,6 +1343,9 @@ export class PgClient {
           if (dbError !== undefined) {
             throw dbError
           }
+          if (decodeError !== undefined) {
+            throw decodeError
+          }
           return {
             command,
             rowCount,
@@ -1336,6 +1379,7 @@ export class PgClient {
       let currentRows: PgRow[] = []
       let currentRawRows: (readonly PgValue[])[] = []
       let dbError: PgDatabaseError | undefined = undefined
+      let decodeError: unknown = undefined
 
       while (true) {
         const msg = await this.readNextMessage()
@@ -1352,14 +1396,20 @@ export class PgClient {
             break
           }
           case 'DataRow':
-            this.decodeDataRow(
-              msg.columns,
-              currentFields,
-              currentFormats,
-              rowMode,
-              currentRows,
-              currentRawRows,
-            )
+            if (decodeError === undefined && dbError === undefined) {
+              try {
+                this.decodeDataRow(
+                  msg.columns,
+                  currentFields,
+                  currentFormats,
+                  rowMode,
+                  currentRows,
+                  currentRawRows,
+                )
+              } catch (err) {
+                decodeError = err
+              }
+            }
             break
           case 'CommandComplete': {
             const parsed = parseCommandCompleteTag(msg.tag)
@@ -1398,6 +1448,9 @@ export class PgClient {
             this._txStatus = msg.txStatus
             if (dbError !== undefined) {
               throw dbError
+            }
+            if (decodeError !== undefined) {
+              throw decodeError
             }
             return results
           default:
@@ -1565,6 +1618,7 @@ export class PgClient {
       formats: readonly PgFormatCode[]
       rows: PgRow[]
       rawRows: (readonly PgValue[])[]
+      decodeError: PgError | undefined
     } => {
       const plan = plans[idx]
       if (plan !== undefined && plan.cached) {
@@ -1573,6 +1627,7 @@ export class PgClient {
           formats: plan.resultFormats,
           rows: [],
           rawRows: [],
+          decodeError: undefined,
         }
       }
       return {
@@ -1580,6 +1635,7 @@ export class PgClient {
         formats: [],
         rows: [],
         rawRows: [],
+        decodeError: undefined,
       }
     }
 
@@ -1616,6 +1672,7 @@ export class PgClient {
             formats: fmts,
             rows: current.rows,
             rawRows: current.rawRows,
+            decodeError: current.decodeError,
           }
           break
         }
@@ -1625,30 +1682,44 @@ export class PgClient {
             formats: [],
             rows: current.rows,
             rawRows: current.rawRows,
+            decodeError: current.decodeError,
           }
           break
         case 'DataRow':
-          this.decodeDataRow(
-            msg.columns,
-            current.fields,
-            current.formats,
-            rowMode,
-            current.rows,
-            current.rawRows,
-          )
+          if (current.decodeError === undefined) {
+            try {
+              this.decodeDataRow(
+                msg.columns,
+                current.fields,
+                current.formats,
+                rowMode,
+                current.rows,
+                current.rawRows,
+              )
+            } catch (err) {
+              current.decodeError = toPgError(err, PG_ERR_MALFORMED_VALUE, 'Row decode failed')
+            }
+          }
           break
         case 'CommandComplete': {
-          const parsed = parseCommandCompleteTag(msg.tag)
-          results.push({
-            kind: 'ok',
-            result: {
-              command: parsed.command,
-              rowCount: parsed.rowCount,
-              fields: current.fields,
-              rows: current.rows,
-              rawRows: current.rawRows,
-            },
-          })
+          if (current.decodeError !== undefined) {
+            results.push({
+              kind: 'err',
+              error: current.decodeError,
+            })
+          } else {
+            const parsed = parseCommandCompleteTag(msg.tag)
+            results.push({
+              kind: 'ok',
+              result: {
+                command: parsed.command,
+                rowCount: parsed.rowCount,
+                fields: current.fields,
+                rows: current.rows,
+                rawRows: current.rawRows,
+              },
+            })
+          }
           itemIndex += 1
           current = initItem(itemIndex)
           break
@@ -1801,6 +1872,7 @@ export class PgClient {
                     let command = ''
                     let rowCount: number | null = null
                     let execDbError: PgDatabaseError | undefined = undefined
+                    let execDecodeError: unknown = undefined
 
                     while (true) {
                       const reply = await owner.readNextMessage()
@@ -1809,14 +1881,20 @@ export class PgClient {
                         case 'BindComplete':
                           break
                         case 'DataRow':
-                          owner.decodeDataRow(
-                            reply.columns,
-                            fields,
-                            resultFormats,
-                            rowMode,
-                            rows,
-                            rawRows,
-                          )
+                          if (execDecodeError === undefined && execDbError === undefined) {
+                            try {
+                              owner.decodeDataRow(
+                                reply.columns,
+                                fields,
+                                resultFormats,
+                                rowMode,
+                                rows,
+                                rawRows,
+                              )
+                            } catch (err) {
+                              execDecodeError = err
+                            }
+                          }
                           break
                         case 'CommandComplete': {
                           const parsed = parseCommandCompleteTag(reply.tag)
@@ -1837,6 +1915,9 @@ export class PgClient {
                           owner._txStatus = reply.txStatus
                           if (execDbError !== undefined) {
                             throw execDbError
+                          }
+                          if (execDecodeError !== undefined) {
+                            throw execDecodeError
                           }
                           return {
                             command,
@@ -1955,6 +2036,13 @@ export class PgClient {
     })
   }
 
+  private observeMessage(msg: BackendMessage): BackendMessage {
+    if (msg.kind === 'ReadyForQuery') {
+      this._txStatus = msg.txStatus
+    }
+    return msg
+  }
+
   private readNextMessage(signal?: AbortSignal): Promise<BackendMessage> {
     if (this.messageQueueHead < this.messageQueue.length) {
       const msg = this.messageQueue[this.messageQueueHead]
@@ -1970,7 +2058,7 @@ export class PgClient {
         this.messageQueueHead = 0
       }
       if (msg !== undefined) {
-        return Promise.resolve(msg)
+        return Promise.resolve(this.observeMessage(msg))
       }
     }
 
@@ -2003,7 +2091,7 @@ export class PgClient {
       const waiter: MessageWaiter = {
         resolve: (msg: BackendMessage): void => {
           cleanup()
-          resolve(msg)
+          resolve(this.observeMessage(msg))
         },
         reject: (err: Error): void => {
           cleanup()

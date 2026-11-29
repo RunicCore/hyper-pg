@@ -231,15 +231,28 @@ export class PgCursor {
     const rows: PgRow[] = []
     const rawRows: (readonly PgValue[])[] = []
     let fetchedRows = 0
+    let decodeError: unknown = undefined
 
     while (true) {
       const msg = await this.session.readNextMessage(this.signal)
       switch (msg.kind) {
         case 'DataRow':
-          this.decodeRow(msg.columns, rows, rawRows)
+          if (decodeError === undefined) {
+            try {
+              this.decodeRow(msg.columns, rows, rawRows)
+            } catch (err) {
+              decodeError = err
+            }
+          }
           fetchedRows += 1
           break
         case 'PortalSuspended':
+          if (decodeError !== undefined) {
+            this.closed = true
+            this.exhausted = true
+            await this.closePortalAndSync()
+            throw decodeError
+          }
           return {
             command: 'FETCH',
             rowCount: fetchedRows,
@@ -252,6 +265,9 @@ export class PgCursor {
           this.exhausted = true
           this.closed = true
           await this.closePortalAndSync()
+          if (decodeError !== undefined) {
+            throw decodeError
+          }
           return {
             command: parsed.command,
             rowCount: parsed.rowCount,
@@ -264,6 +280,9 @@ export class PgCursor {
           this.exhausted = true
           this.closed = true
           await this.closePortalAndSync()
+          if (decodeError !== undefined) {
+            throw decodeError
+          }
           return {
             command: '',
             rowCount: null,
