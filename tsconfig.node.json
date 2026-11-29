@@ -5,5 +5,5 @@
     "noImplicitOverride": true,
     "customConditions": []
   },
-  "exclude": []
+  "exclude": ["test/native/**/*.ts", "bench/bench-native.ts"]
 }
