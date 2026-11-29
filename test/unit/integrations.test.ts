@@ -8,7 +8,7 @@ import { Module, start } from '@hyperts/di'
 import { PLAN_VERSION, type PlanOf } from '@hyperts/schema'
 import { build, freeze } from '@hyperts/threads'
 import { PgClient } from '../../src/client/client.ts'
-import type { QueryResult } from '../../src/client/types.ts'
+import type { QueryOptions, QueryResult } from '../../src/client/types.ts'
 import { PG_POOL, PgModule } from '../../src/di.ts'
 import {
   PG_ERR_CLOSED,
@@ -533,12 +533,20 @@ function makeField(name: string, typeOid: number): PgFieldDescription {
 
 class StubQueryable implements PgQueryable {
   private readonly result: QueryResult
+  lastOpts: QueryOptions | undefined = undefined
 
   constructor(result: QueryResult) {
     this.result = result
   }
 
-  query(_sql: string, _params?: readonly PgParam[]): Promise<QueryResult> {
+  query(_sql: string, _params?: readonly PgParam[], opts?: QueryOptions): Promise<QueryResult> {
+    this.lastOpts = opts
+    if (opts?.rowMode === 'map') {
+      return Promise.resolve({
+        ...this.result,
+        rawRows: [],
+      })
+    }
     return Promise.resolve(this.result)
   }
 }
@@ -694,6 +702,16 @@ describe('hyper-pg/schema (PgBytesSerde, pgRowToWireObject, typedQuery/One/Maybe
         err.code === PG_ERR_SCHEMA_DECODE &&
         err.issues.length > 0,
     )
+
+    // Caller passing { rowMode: 'map' } still succeeds because typedQuery overrides rowMode to 'array'
+    const mapList = await typedQuery<UserRow>(stub1, 'SELECT 1', [], { rowMode: 'map' }, USER_ROW_PLAN)
+    assert.equal(mapList.length, 1)
+    assert.equal(mapList[0]?.id, 42n)
+    assert.equal(stub1.lastOpts?.rowMode, 'array')
+
+    const mapOne = await typedOne<UserRow>(stub1, 'SELECT 1', [], { rowMode: 'map' }, USER_ROW_PLAN)
+    assert.equal(mapOne.name, 'Alice')
+    assert.equal(stub1.lastOpts?.rowMode, 'array')
   })
 })
 

@@ -16,13 +16,16 @@ import type { NotificationEvent } from '../../src/client/types.ts'
 import {
   PG_ERR_AUTH_FAILED,
   PG_ERR_CACHED_PLAN_INVALIDATED,
+  PG_ERR_CLOSED,
+  PG_ERR_INT8_OVERFLOW,
   PG_ERR_QUERY_CANCELED,
   PgConnectionError,
   PgDatabaseError,
+  PgProtocolError,
   PgTimeoutError,
   type PgDiagnosticFields,
 } from '../../src/errors.ts'
-import { OID_INT4, OID_TEXT } from '../../src/types/oids.ts'
+import { OID_INT4, OID_INT8, OID_TEXT } from '../../src/types/oids.ts'
 import { concatChunks } from '../../src/wire/encoder.ts'
 import type { PgFormatCode, PgTxStatus } from '../../src/wire/messages.ts'
 
@@ -224,6 +227,20 @@ function msgNotification(pid: number, channel: string, payload: string): Uint8Ar
 function int4Bin(val: number): Uint8Array {
   const b = new Uint8Array(4)
   writeI32(b, 0, val)
+  return b
+}
+
+function int8Bin(val: bigint): Uint8Array {
+  const b = new Uint8Array(8)
+  const v = val < 0n ? val + (1n << 64n) : val
+  b[0] = Number((v >> 56n) & 0xffn)
+  b[1] = Number((v >> 48n) & 0xffn)
+  b[2] = Number((v >> 40n) & 0xffn)
+  b[3] = Number((v >> 32n) & 0xffn)
+  b[4] = Number((v >> 24n) & 0xffn)
+  b[5] = Number((v >> 16n) & 0xffn)
+  b[6] = Number((v >> 8n) & 0xffn)
+  b[7] = Number(v & 0xffn)
   return b
 }
 
@@ -1279,6 +1296,345 @@ describe('PgClient extended query, LRU cache, invalidation retry, FIFO, pipeline
       assert.equal(simpleRes[1]?.rows[0]?.get('b'), 'two')
     } finally {
       await client.close()
+      await server.close()
+    }
+  })
+
+  it('keeps wire protocol synchronized after row decode overflow (2004) in query (miss+hit), simple, pipeline, and prepare().execute()', async () => {
+    const OVERFLOW_VAL = 9007199254740993n
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      const statements = new Map<string, string>()
+      let boundStmt = ''
+      let boundResultFormats: readonly number[] = [0]
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'P') {
+            const parsed = parseParsePayload(msg.payload)
+            statements.set(parsed.stmt, parsed.sql)
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            const stmtName = readCStringAt(msg.payload, 1).value
+            const sql = statements.get(stmtName) ?? ''
+            if (sql === 'OVERFLOW') {
+              sock.write(
+                concatChunks([
+                  msgParameterDescription([]),
+                  msgRowDescription([{ name: 'big', typeOid: OID_INT8, format: 0 }]),
+                ]),
+              )
+            } else {
+              sock.write(
+                concatChunks([
+                  msgParameterDescription([]),
+                  msgRowDescription([{ name: 'ok', typeOid: OID_INT4, format: 0 }]),
+                ]),
+              )
+            }
+          } else if (msg.tag === 'B') {
+            const bound = parseBindPayload(msg.payload)
+            boundStmt = bound.stmt
+            boundResultFormats = bound.resultFormats
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'E') {
+            const sql = statements.get(boundStmt) ?? ''
+            const fmt0 = boundResultFormats[0] ?? 0
+            if (sql === 'OVERFLOW') {
+              const col = fmt0 === 1 ? int8Bin(OVERFLOW_VAL) : utf8(OVERFLOW_VAL.toString())
+              sock.write(
+                concatChunks([
+                  msgDataRow([col]),
+                  msgDataRow([col]),
+                  msgCommandComplete('SELECT 2'),
+                ]),
+              )
+            } else {
+              const col = fmt0 === 1 ? int4Bin(1) : utf8('1')
+              sock.write(concatChunks([msgDataRow([col]), msgCommandComplete('SELECT 1')]))
+            }
+          } else if (msg.tag === 'Q') {
+            const sql = readCStringAt(msg.payload, 0).value
+            if (sql === 'OVERFLOW') {
+              sock.write(
+                concatChunks([
+                  msgRowDescription([{ name: 'big', typeOid: OID_INT8, format: 0 }]),
+                  msgDataRow([utf8(OVERFLOW_VAL.toString())]),
+                  msgDataRow([utf8(OVERFLOW_VAL.toString())]),
+                  msgCommandComplete('SELECT 2'),
+                  msgReadyForQuery('I'),
+                ]),
+              )
+            } else {
+              sock.write(
+                concatChunks([
+                  msgRowDescription([{ name: 'ok', typeOid: OID_INT4, format: 0 }]),
+                  msgDataRow([utf8('1')]),
+                  msgCommandComplete('SELECT 1'),
+                  msgReadyForQuery('I'),
+                ]),
+              )
+            }
+          } else if (msg.tag === 'C') {
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'S') {
+            sock.write(msgReadyForQuery('I'))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      int8AsNumber: true,
+    })
+
+    try {
+      // 1. query() cache miss -> 2004, followed immediately by healthy SELECT 1
+      await assert.rejects(
+        () => client.query('OVERFLOW'),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INT8_OVERFLOW,
+      )
+      assert.equal((await client.query('SELECT 1')).rows[0]?.get('ok'), 1)
+
+      // 2. query() cache hit (binary int8 decode) -> 2004, followed by healthy SELECT 1
+      await assert.rejects(
+        () => client.query('OVERFLOW'),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INT8_OVERFLOW,
+      )
+      assert.equal((await client.query('SELECT 1')).rows[0]?.get('ok'), 1)
+
+      // 3. simple() -> 2004, followed by healthy SELECT 1
+      await assert.rejects(
+        () => client.simple('OVERFLOW'),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INT8_OVERFLOW,
+      )
+      assert.equal((await client.query('SELECT 1')).rows[0]?.get('ok'), 1)
+
+      // 4. pipeline() -> item 0 reports err(2004), item 1 still succeeds, followed by SELECT 1
+      const piped = await client.pipeline([{ sql: 'OVERFLOW' }, { sql: 'SELECT 1' }])
+      assert.equal(piped.length, 2)
+      assert.equal(piped[0]?.kind, 'err')
+      if (piped[0]?.kind === 'err') {
+        assert.equal(piped[0].error.code, PG_ERR_INT8_OVERFLOW)
+      }
+      assert.equal(piped[1]?.kind, 'ok')
+      if (piped[1]?.kind === 'ok') {
+        assert.equal(piped[1].result.rows[0]?.get('ok'), 1)
+      }
+      assert.equal((await client.query('SELECT 1')).rows[0]?.get('ok'), 1)
+
+      // 5. prepare().execute() -> 2004, followed by healthy SELECT 1
+      const stmt = await client.prepare('OVERFLOW')
+      try {
+        await assert.rejects(
+          () => stmt.execute(),
+          (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INT8_OVERFLOW,
+        )
+      } finally {
+        await stmt.close()
+      }
+      assert.equal((await client.query('SELECT 1')).rows[0]?.get('ok'), 1)
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('evicts poisoned cached statement on 0A000 inside a transaction so next idle execution reparses with a new name', async () => {
+    const parsedNames: string[] = []
+    const closedNames: string[] = []
+    let txStatus: PgTxStatus = 'I'
+    let failNextBind = false
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      let inError = false
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'S') {
+            inError = false
+            sock.write(msgReadyForQuery(txStatus))
+          } else if (inError) {
+            continue
+          } else if (msg.tag === 'Q') {
+            const sql = readCStringAt(msg.payload, 0).value
+            if (sql === 'BEGIN') txStatus = 'T'
+            if (sql === 'ROLLBACK') txStatus = 'I'
+            sock.write(concatChunks([msgCommandComplete(sql), msgReadyForQuery(txStatus)]))
+          } else if (msg.tag === 'C') {
+            closedNames.push(readCStringAt(msg.payload, 1).value)
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'P') {
+            const parsed = parseParsePayload(msg.payload)
+            parsedNames.push(parsed.stmt)
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([]),
+                msgRowDescription([{ name: 'v', typeOid: OID_INT4, format: 0 }]),
+              ]),
+            )
+          } else if (msg.tag === 'B') {
+            if (failNextBind) {
+              failNextBind = false
+              inError = true
+              txStatus = 'E'
+              sock.write(
+                msgDiagnostic('E', [
+                  ['V', 'ERROR'],
+                  ['C', '0A000'],
+                  ['M', 'cached plan must not change result type'],
+                  ['R', 'RevalidateCachedQuery'],
+                ]),
+              )
+            } else {
+              sock.write(msgBindComplete())
+            }
+          } else if (msg.tag === 'E') {
+            sock.write(concatChunks([msgDataRow([utf8('7')]), msgCommandComplete('SELECT 1')]))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+    })
+
+    try {
+      // Populate cache
+      await client.query('SELECT v FROM items')
+      assert.equal(parsedNames.length, 1)
+      const firstStmtName = parsedNames[0]
+
+      // Enter transaction and trigger 0A000 on cache hit
+      await client.simple('BEGIN')
+      failNextBind = true
+      await assert.rejects(
+        () => client.query('SELECT v FROM items'),
+        (err: unknown) =>
+          err instanceof PgDatabaseError && err.code === PG_ERR_CACHED_PLAN_INVALIDATED,
+      )
+      assert.equal(client.txStatus, 'E')
+      assert.equal(parsedNames.length, 1) // Must NOT have auto-retried inside tx
+
+      // Roll back to idle and re-run -> must reparse with a brand new statement name and close the old one
+      await client.simple('ROLLBACK')
+      assert.equal(client.txStatus, 'I')
+      const res = await client.query('SELECT v FROM items')
+      assert.equal(res.rows[0]?.get('v'), 7)
+      assert.equal(parsedNames.length, 2)
+      assert.notEqual(parsedNames[1], firstStmtName)
+      assert.deepEqual(closedNames, [firstStmtName])
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('rejects queries queued after close() with PG_ERR_CLOSED (1005) while in-flight query finishes cleanly', async () => {
+    let onExecuteReceived: (() => void) | undefined = undefined
+    const executeReceived = new Promise<void>((resolve) => {
+      onExecuteReceived = resolve
+    })
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'P') {
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([]),
+                msgRowDescription([{ name: 'v', typeOid: OID_INT4, format: 0 }]),
+              ]),
+            )
+          } else if (msg.tag === 'B') {
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'E') {
+            if (onExecuteReceived !== undefined) {
+              const notify = onExecuteReceived
+              onExecuteReceived = undefined
+              notify()
+            }
+            setTimeout(() => {
+              sock.write(
+                concatChunks([
+                  msgDataRow([utf8('123')]),
+                  msgCommandComplete('SELECT 1'),
+                  msgReadyForQuery('I'),
+                ]),
+              )
+            }, 30)
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+
+    try {
+      const inFlight = client.query('SELECT 123 AS v')
+      await executeReceived
+      const closing = client.close()
+
+      await assert.rejects(
+        () => client.query('SELECT 456'),
+        (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_CLOSED,
+      )
+
+      const res = await inFlight
+      assert.equal(res.rows[0]?.get('v'), 123)
+      await closing
+      assert.equal(client.isClosed, true)
+    } finally {
       await server.close()
     }
   })

@@ -180,7 +180,9 @@ export async function typedQuery<TRow>(
     )
   }
   const program = prepare<TRow>(plan)
-  const res = await target.query(sql, params, opts)
+  const queryOpts: QueryOptions =
+    opts === undefined ? { rowMode: 'array' } : { ...opts, rowMode: 'array' }
+  const res = await target.query(sql, params, queryOpts)
   return decodeResultRows<TRow>(res, program)
 }
 

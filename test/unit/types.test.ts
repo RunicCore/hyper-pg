@@ -48,6 +48,7 @@ import {
   OID_INT8,
   OID_INT8_ARRAY,
   OID_INTERVAL,
+  OID_INTERVAL_ARRAY,
   OID_JSON,
   OID_JSONB,
   OID_JSONB_ARRAY,
@@ -83,6 +84,7 @@ import {
   pgCustom,
   pgInt4,
   pgInt8,
+  pgInterval,
   pgJsonb,
   pgNumeric,
   pgText,
@@ -413,6 +415,23 @@ describe('TypeRegistry scalar binary & text round-trips', () => {
     assert.equal(tstzDecoded.getTime(), tstzDate.getTime())
     const ivBin = reg.encodeParam(iv1, OID_INTERVAL, true)
     assert.deepEqual(reg.decodeColumn(OID_INTERVAL, 1, ivBin.bytes), iv1)
+
+    // String interval scalar uses text format 0 even when preferBinary=true, and binary array accepts string elements
+    const ivStrScalar = reg.encodeParam(pgInterval('1 day 2 hours'), OID_INTERVAL, true)
+    assert.equal(ivStrScalar.format, 0)
+    assert.ok(ivStrScalar.bytes !== null)
+    assert.equal(new TextDecoder().decode(ivStrScalar.bytes), '1 day 2 hours')
+
+    const ivStrArray = reg.encodeParam(
+      pgArray(OID_INTERVAL_ARRAY, ['1 day 2 hours']),
+      OID_INTERVAL_ARRAY,
+      true,
+    )
+    assert.equal(ivStrArray.format, 1)
+    assert.ok(ivStrArray.bytes !== null)
+    assert.deepEqual(reg.decodeColumn(OID_INTERVAL_ARRAY, 1, ivStrArray.bytes), [
+      { months: 0, days: 1, microseconds: 7200000000n },
+    ])
   })
 
   it('handles bytea ownership, hex text, and legacy octal escape text', () => {

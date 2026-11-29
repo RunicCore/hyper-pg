@@ -295,7 +295,7 @@ export class TypeRegistry {
 
     const codec = oid !== 0 ? this.codecs.get(oid) : undefined
 
-    if (preferBinary) {
+    if (preferBinary && !(oid === OID_INTERVAL && typeof cur === 'string')) {
       if (codec !== undefined && codec.encodeBinary !== undefined) {
         return { format: 1, bytes: codec.encodeBinary(cur) }
       }
@@ -554,7 +554,8 @@ export class TypeRegistry {
       decodeText: decodeIntervalText,
       decodeBinary: decodeIntervalBinary,
       encodeText: encodeIntervalText,
-      encodeBinary: encodeIntervalBinary,
+      encodeBinary: (v: PgParam) =>
+        encodeIntervalBinary(typeof v === 'string' ? decodeIntervalText(v) : v),
     })
     this.registerNamedOid('interval', OID_INTERVAL)
 
