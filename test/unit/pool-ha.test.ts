@@ -669,6 +669,53 @@ describe('Multi-Host HA (connectWithHa & verifySessionAttrs)', () => {
     }
   })
 
+  it('treats PG 14+ hot standby with default_transaction_read_only=off as read-only and not read-write', async () => {
+    const hotStandby = await startMockPgNode({
+      label: 'hot-standby',
+      paramStatuses: [
+        ['in_hot_standby', 'on'],
+        ['default_transaction_read_only', 'off'],
+      ],
+    })
+
+    try {
+      await assert.rejects(
+        () =>
+          connectWithHa(
+            resolveClientConfig({
+              hosts: [{ kind: 'tcp', host: '127.0.0.1', port: hotStandby.port }],
+              targetSessionAttrs: 'read-write',
+              ssl: { mode: 'disable' },
+            }),
+          ),
+        (err: unknown) =>
+          err instanceof PgConnectionError && err.code === PG_ERR_NO_MATCHING_HOST,
+      )
+
+      const roClient = await connectWithHa(
+        resolveClientConfig({
+          hosts: [{ kind: 'tcp', host: '127.0.0.1', port: hotStandby.port }],
+          targetSessionAttrs: 'read-only',
+          ssl: { mode: 'disable' },
+        }),
+      )
+      try {
+        assert.equal(await verifySessionAttrs(roClient, 'read-only'), true)
+        assert.equal(await verifySessionAttrs(roClient, 'read-write'), false)
+        assert.equal(await verifySessionAttrs(roClient, 'standby'), true)
+        assert.equal(await verifySessionAttrs(roClient, 'primary'), false)
+        assert.equal(
+          hotStandby.parsedStatements.some((s) => s.sql === 'SHOW transaction_read_only'),
+          false,
+        )
+      } finally {
+        await roClient.close()
+      }
+    } finally {
+      await hotStandby.close()
+    }
+  })
+
   it('stops immediately with PG_ERR_QUERY_CANCELED (3004) when AbortSignal is aborted', async () => {
     const node = await startMockPgNode({ label: 'aborted' })
     const ac = new AbortController()

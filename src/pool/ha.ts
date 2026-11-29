@@ -62,12 +62,15 @@ export async function verifySessionAttrs(
     throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Session verification canceled by AbortSignal', 0)
   }
 
+  const inHotStandby = client.getParameterStatus('in_hot_standby')
+  const defaultRo = client.getParameterStatus('default_transaction_read_only')
+
   switch (required) {
     case 'read-write': {
-      // Fast path (PG 14+): ParameterStatus('default_transaction_read_only')
-      const param = client.getParameterStatus('default_transaction_read_only')
-      if (param === 'off') return true
-      if (param === 'on') return false
+      // Per libpq fe-connect.c: a hot standby is never read-write even when
+      // default_transaction_read_only is 'off'.
+      if (inHotStandby === 'on' || defaultRo === 'on') return false
+      if (defaultRo === 'off' && inHotStandby === 'off') return true
       const res =
         signal !== undefined
           ? await client.query('SHOW transaction_read_only', [], { rowMode: 'array', signal })
@@ -75,9 +78,8 @@ export async function verifySessionAttrs(
       return res.rawRows[0]?.[0] === 'off'
     }
     case 'read-only': {
-      const param = client.getParameterStatus('default_transaction_read_only')
-      if (param === 'on') return true
-      if (param === 'off') return false
+      if (inHotStandby === 'on' || defaultRo === 'on') return true
+      if (defaultRo === 'off' && inHotStandby === 'off') return false
       const res =
         signal !== undefined
           ? await client.query('SHOW transaction_read_only', [], { rowMode: 'array', signal })
@@ -86,9 +88,8 @@ export async function verifySessionAttrs(
     }
     case 'primary': {
       // Fast path (PG 14+): ParameterStatus('in_hot_standby')
-      const param = client.getParameterStatus('in_hot_standby')
-      if (param === 'off') return true
-      if (param === 'on') return false
+      if (inHotStandby === 'off') return true
+      if (inHotStandby === 'on') return false
       const res =
         signal !== undefined
           ? await client.query('SELECT pg_is_in_recovery()', [], { rowMode: 'array', signal })
@@ -96,9 +97,8 @@ export async function verifySessionAttrs(
       return res.rawRows[0]?.[0] === false
     }
     case 'standby': {
-      const param = client.getParameterStatus('in_hot_standby')
-      if (param === 'on') return true
-      if (param === 'off') return false
+      if (inHotStandby === 'on') return true
+      if (inHotStandby === 'off') return false
       const res =
         signal !== undefined
           ? await client.query('SELECT pg_is_in_recovery()', [], { rowMode: 'array', signal })
