@@ -17,5 +17,5 @@
     "skipLibCheck": true
   },
   "include": ["src/**/*.ts", "test/**/*.ts", "bench/**/*.ts"],
-  "exclude": ["src/sys/node-*.ts", "bench/bench-node.ts"]
+  "exclude": ["dist", "src/sys/node-*", "bench/bench-node.ts"]
 }
