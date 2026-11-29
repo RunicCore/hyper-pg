@@ -70,6 +70,39 @@ function readCStringEnd(buf: Uint8Array, pos: number, end: number): number {
   return nulPos
 }
 
+export type DataRowCellVisitor = (
+  colIndex: number,
+  buf: Uint8Array,
+  offset: number,
+  length: number,
+) => void
+
+export function scanDataRowInPlace(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+  onCell: DataRowCellVisitor,
+): number {
+  const count = readInt16BE(buf, start, end)
+  if (count < 0) {
+    throw pgProtocolError(PG_ERR_INVALID_MESSAGE, `Negative DataRow column count: ${count}`)
+  }
+  let pos = start + 2
+  for (let i = 0; i < count; i++) {
+    const colLen = readInt32BE(buf, pos, end)
+    pos += 4
+    if (colLen === -1) {
+      onCell(i, buf, pos, -1)
+    } else if (colLen < 0 || pos + colLen > end) {
+      throw pgProtocolError(PG_ERR_INVALID_MESSAGE, `Invalid DataRow column length: ${colLen}`)
+    } else {
+      onCell(i, buf, pos, colLen)
+      pos += colLen
+    }
+  }
+  return count
+}
+
 export class WireDecoder {
   private buf: Uint8Array = new Uint8Array(0)
   private readPos = 0
@@ -164,12 +197,11 @@ export class WireDecoder {
     )
   }
 
-  nextMessage(): BackendMessage | null {
+  private readNextFrameEnd(): number {
     const unread = this.writePos - this.readPos
     if (unread < 5) {
-      return null
+      return -1
     }
-    const tag = this.buf[this.readPos]
     const msgLen = readInt32BE(this.buf, this.readPos + 1, this.writePos)
     if (msgLen < 4) {
       throw pgProtocolError(
@@ -183,16 +215,44 @@ export class WireDecoder {
         `PostgreSQL message length ${msgLen} exceeds maxMessageBytes (${this.maxMessageBytes})`,
       )
     }
-
     const totalLen = 1 + msgLen
     if (unread < totalLen) {
+      return -1
+    }
+    return this.readPos + totalLen
+  }
+
+  nextMessage(): BackendMessage | null {
+    const payloadEnd = this.readNextFrameEnd()
+    if (payloadEnd === -1) {
       return null
     }
-
+    const tag = this.buf[this.readPos] ?? 0
     const payloadStart = this.readPos + 5
-    const payloadEnd = this.readPos + totalLen
-    const message = this.decodeMessage(tag ?? 0, payloadStart, payloadEnd)
+    const message = this.decodeMessage(tag, payloadStart, payloadEnd)
 
+    this.readPos = payloadEnd
+    this.maybeCompactOrShrink()
+    return message
+  }
+
+  nextMessageWithRowHandler(
+    onDataRow: (buf: Uint8Array, payloadStart: number, payloadEnd: number) => void,
+  ): BackendMessage | 'handled' | null {
+    const payloadEnd = this.readNextFrameEnd()
+    if (payloadEnd === -1) {
+      return null
+    }
+    const tag = this.buf[this.readPos] ?? 0
+    const payloadStart = this.readPos + 5
+    if (tag === 68) {
+      // 'D' DataRow: invoke handler before advancing readPos or compacting this.buf
+      onDataRow(this.buf, payloadStart, payloadEnd)
+      this.readPos = payloadEnd
+      this.maybeCompactOrShrink()
+      return 'handled'
+    }
+    const message = this.decodeMessage(tag, payloadStart, payloadEnd)
     this.readPos = payloadEnd
     this.maybeCompactOrShrink()
     return message
@@ -426,27 +486,14 @@ export class WireDecoder {
   }
 
   private decodeDataRow(start: number, end: number): BackendMessage {
-    const count = readInt16BE(this.buf, start, end)
-    if (count < 0) {
-      throw pgProtocolError(PG_ERR_INVALID_MESSAGE, `Negative DataRow column count: ${count}`)
-    }
     const columns: (Uint8Array | null)[] = []
-    let pos = start + 2
-    for (let i = 0; i < count; i++) {
-      const colLen = readInt32BE(this.buf, pos, end)
-      pos += 4
-      if (colLen === -1) {
+    scanDataRowInPlace(this.buf, start, end, (_colIndex, buf, offset, length) => {
+      if (length === -1) {
         columns.push(null)
-      } else if (colLen < 0 || pos + colLen > end) {
-        throw pgProtocolError(
-          PG_ERR_INVALID_MESSAGE,
-          `Invalid DataRow column length: ${colLen}`,
-        )
       } else {
-        columns.push(this.buf.slice(pos, pos + colLen))
-        pos += colLen
+        columns.push(buf.slice(offset, offset + length))
       }
-    }
+    })
     return { kind: 'DataRow', columns }
   }
 

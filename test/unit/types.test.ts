@@ -91,6 +91,7 @@ import {
   pgUuid,
 } from '../../src/types/values.ts'
 import type { PgInterval, PgParam } from '../../src/types/values.ts'
+import type { PgFieldDescription } from '../../src/wire/messages.ts'
 
 function writeI32(buf: Uint8Array, offset: number, val: number): void {
   buf[offset] = (val >>> 24) & 0xff
@@ -590,5 +591,53 @@ describe('TypeRegistry custom OIDs, parameter inference, and fallbacks', () => {
       () => reg.encodeParam('bad\0text', OID_TEXT, false),
       (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_MALFORMED_VALUE,
     )
+  })
+
+  it('tracks registry version, respects customOids override on built-ins, and returns owned bytea copies in-place', () => {
+    const reg = new TypeRegistry()
+    assert.equal(reg.version, 0)
+
+    const buf = new Uint8Array([0xaa, 0xbb, 0, 0, 0, 42, 0x11, 0x22, 0x33, 0xcc])
+    const int4Codec = reg.getCodec(OID_INT4)
+    assert.equal(reg.decodeCellInPlace(OID_INT4, 1, int4Codec, buf, 2, 4), 42)
+
+    // Built-in bytea in-place returns an owned copy isolated from backing buffer mutations
+    const byteaCodec = reg.getCodec(OID_BYTEA)
+    const owned = reg.decodeCellInPlace(OID_BYTEA, 1, byteaCodec, buf, 6, 3)
+    assert.ok(owned instanceof Uint8Array)
+    assert.deepEqual(owned, new Uint8Array([0x11, 0x22, 0x33]))
+    buf[6] = 0xff
+    assert.equal(owned[0], 0x11)
+
+    // Registering a custom override for a built-in OID bumps version and bypasses fast-path switch
+    let capturedBytes: Uint8Array | undefined = undefined
+    reg.register({
+      oid: OID_INT4,
+      decodeText: (s) => `custom-text:${s}`,
+      decodeBinary: (b) => {
+        capturedBytes = b
+        return `custom-bin:${b.length}`
+      },
+    })
+    assert.equal(reg.version, 1)
+
+    const fields: readonly PgFieldDescription[] = [
+      {
+        name: 'n',
+        tableOid: 0,
+        columnAttr: 1,
+        typeOid: OID_INT4,
+        typeSize: 4,
+        typeModifier: -1,
+        format: 1,
+      },
+    ]
+    const resolved = reg.resolveColumnCodecs(fields)
+    const out = reg.decodeCellInPlace(OID_INT4, 1, resolved[0], buf, 2, 4)
+    assert.equal(out, 'custom-bin:4')
+    assert.ok(capturedBytes !== undefined)
+    // Custom binary codec received an owned copy
+    buf[5] = 99
+    assert.equal(capturedBytes[3], 42)
   })
 })

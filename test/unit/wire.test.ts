@@ -6,7 +6,7 @@ import {
   PG_ERR_MAX_MESSAGE_SIZE,
   PgProtocolError,
 } from '../../src/errors.ts'
-import { WireDecoder } from '../../src/wire/decoder.ts'
+import { WireDecoder, scanDataRowInPlace } from '../../src/wire/decoder.ts'
 import {
   concatChunks,
   encodeBind,
@@ -331,5 +331,70 @@ describe('WireDecoder', () => {
     assert.ok(third !== null && third.kind === 'CopyData')
     assert.equal(dec.bufferedBytes, 0)
     assert.equal(dec.bufferCapacity, 0)
+  })
+
+  it('scans DataRow frames in-place via nextMessageWithRowHandler and scanDataRowInPlace', () => {
+    const dec = new WireDecoder()
+    const row1 = frame(
+      'D',
+      concatChunks([
+        int16Bytes(3),
+        int32Bytes(2),
+        new Uint8Array([49, 50]),
+        int32Bytes(-1),
+        int32Bytes(0),
+      ]),
+    )
+    const row2 = frame('D', concatChunks([int16Bytes(1), int32Bytes(1), new Uint8Array([65])]))
+    const done = frame('C', cstr('SELECT 2'))
+    dec.push(concatChunks([row1, row2, done]))
+
+    const scannedRows: (readonly (string | null)[])[] = []
+    const utf8 = new TextDecoder()
+    const onRow = (buf: Uint8Array, start: number, end: number): void => {
+      const cells: (string | null)[] = []
+      const count = scanDataRowInPlace(buf, start, end, (_colIndex, cellBuf, offset, length) => {
+        if (length === -1) {
+          cells.push(null)
+        } else {
+          cells.push(utf8.decode(cellBuf.subarray(offset, offset + length)))
+        }
+      })
+      // Simulate trailing missing column fill for 3-column schema
+      for (let i = count; i < 3; i++) {
+        cells.push(null)
+      }
+      scannedRows.push(cells)
+    }
+
+    assert.equal(dec.nextMessageWithRowHandler(onRow), 'handled')
+    assert.equal(dec.nextMessageWithRowHandler(onRow), 'handled')
+    assert.deepEqual(dec.nextMessageWithRowHandler(onRow), {
+      kind: 'CommandComplete',
+      tag: 'SELECT 2',
+    })
+    assert.equal(dec.nextMessageWithRowHandler(onRow), null)
+    assert.deepEqual(scannedRows, [
+      ['12', null, ''],
+      ['A', null, null],
+    ])
+
+    // Corrupt colLen < -1 throws PG_ERR_INVALID_MESSAGE (2001)
+    const badColLen = frame('D', concatChunks([int16Bytes(1), int32Bytes(-2)]))
+    const decBad = new WireDecoder()
+    decBad.push(badColLen)
+    assert.throws(
+      () => decBad.nextMessageWithRowHandler(onRow),
+      (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INVALID_MESSAGE,
+    )
+
+    // Truncated DataRow column payload throws PG_ERR_INVALID_MESSAGE (2001)
+    const truncated = frame('D', concatChunks([int16Bytes(1), int32Bytes(10), new Uint8Array([1, 2])]))
+    const decTrunc = new WireDecoder()
+    decTrunc.push(truncated)
+    assert.throws(
+      () => decTrunc.nextMessageWithRowHandler(onRow),
+      (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_INVALID_MESSAGE,
+    )
   })
 })

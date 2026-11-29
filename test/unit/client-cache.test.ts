@@ -96,6 +96,13 @@ function msgAuthCleartext(): Uint8Array {
   return frame('R', p)
 }
 
+function msgAuthMd5(salt: Uint8Array): Uint8Array {
+  const p = new Uint8Array(8)
+  writeI32(p, 0, 5)
+  p.set(salt, 4)
+  return frame('R', p)
+}
+
 function msgAuthSasl(mechs: readonly string[]): Uint8Array {
   const parts: Uint8Array[] = [new Uint8Array(4)]
   writeI32(parts[0] ?? new Uint8Array(4), 0, 10)
@@ -422,6 +429,8 @@ describe('PreparedStatementCache', () => {
     paramOids: oids,
     fields: [],
     resultFormats: [],
+    columnCodecs: [],
+    registryVersion: 0,
   })
 
   it('promotes LRU hits, evicts oldest entry, and never reuses monotonic names', () => {
@@ -1704,6 +1713,139 @@ describe('PgClient extended query, LRU cache, invalidation retry, FIFO, pipeline
       // Next valid query still flushes the evicted Close('S', '_hpg_1') frame on the wire
       await client.query('SELECT 3')
       assert.deepEqual(closedStatements, ['_hpg_1'])
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('rejects non-SASL auth (trust, cleartext, MD5) when channelBinding is require (1004)', async () => {
+    const modes: readonly ('trust' | 'cleartext' | 'md5')[] = ['trust', 'cleartext', 'md5']
+    for (let i = 0; i < modes.length; i++) {
+      const mode = modes[i]
+      if (mode === undefined) continue
+      const server = await startMockPgServer((sock) => {
+        const reader = new FrontendFrameReader()
+        sock.on('data', (chunk) => {
+          reader.push(chunk)
+          const startup = reader.readStartupOrCancel()
+          if (startup !== null && startup.kind === 'startup') {
+            if (mode === 'trust') {
+              sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+            } else if (mode === 'cleartext') {
+              sock.write(msgAuthCleartext())
+            } else {
+              sock.write(msgAuthMd5(new Uint8Array([1, 2, 3, 4])))
+            }
+          }
+        })
+      })
+
+      const client = new PgClient({
+        host: '127.0.0.1',
+        port: server.port,
+        user: 'alice',
+        password: 'pw',
+        database: 'mydb',
+        ssl: { mode: 'disable' },
+        channelBinding: 'require',
+        allowCleartextOverPlaintext: true,
+      })
+
+      try {
+        await assert.rejects(
+          () => client.connect(),
+          (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_AUTH_FAILED,
+        )
+      } finally {
+        client.destroy()
+        await server.close()
+      }
+    }
+  })
+
+  it('refreshes cached resultFormats and columnCodecs when a custom codec is registered after warmup', async () => {
+    const CUSTOM_OID = 99887
+    const bindCalls: ParsedBind[] = []
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      let lastResultFormats: readonly number[] = [0]
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'P') {
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([]),
+                msgRowDescription([{ name: 'c', typeOid: CUSTOM_OID, format: 0 }]),
+              ]),
+            )
+          } else if (msg.tag === 'B') {
+            const bound = parseBindPayload(msg.payload)
+            bindCalls.push(bound)
+            lastResultFormats = bound.resultFormats
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'E') {
+            const fmt0 = lastResultFormats[0] ?? 0
+            const cell = fmt0 === 1 ? new Uint8Array([0xde, 0xad]) : utf8('raw-text')
+            sock.write(concatChunks([msgDataRow([cell]), msgCommandComplete('SELECT 1')]))
+          } else if (msg.tag === 'C') {
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'S') {
+            sock.write(msgReadyForQuery('I'))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+    })
+
+    try {
+      // 1. Warm up LRU cache and explicit prepared statement before custom codec exists
+      const r1 = await client.query('SELECT c FROM custom_tbl')
+      assert.equal(r1.rows[0]?.get('c'), 'raw-text')
+      const r2 = await client.query('SELECT c FROM custom_tbl')
+      assert.equal(r2.rows[0]?.get('c'), 'raw-text')
+      assert.deepEqual(bindCalls[1]?.resultFormats, [0])
+
+      const stmt = await client.prepare('SELECT c FROM custom_tbl')
+      const s1 = await stmt.execute()
+      assert.equal(s1.rows[0]?.get('c'), 'raw-text')
+
+      // 2. Register a custom codec with binary decoder AFTER warmup
+      client.registry.register({
+        oid: CUSTOM_OID,
+        decodeText: (t) => `txt:${t}`,
+        decodeBinary: (b) => `bin:${b[0]?.toString(16)}:${b[1]?.toString(16)}`,
+      })
+
+      // 3. Cached query hit and PreparedStatement.execute() both refresh resultFormats=[1] & columnCodecs
+      const r3 = await client.query('SELECT c FROM custom_tbl')
+      assert.equal(r3.rows[0]?.get('c'), 'bin:de:ad')
+      assert.deepEqual(bindCalls[3]?.resultFormats, [1])
+
+      const s2 = await stmt.execute()
+      assert.equal(s2.rows[0]?.get('c'), 'bin:de:ad')
+      assert.deepEqual(bindCalls[4]?.resultFormats, [1])
+      await stmt.close()
     } finally {
       await client.close()
       await server.close()
