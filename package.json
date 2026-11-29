@@ -13,23 +13,23 @@
   "imports": {
     "#net": {
       "native": "@hyperts/sys/net",
-      "default": "node:net"
+      "default": "./src/sys/node-net.ts"
     },
     "#tls": {
       "native": "@hyperts/sys/tls",
-      "default": "node:tls"
+      "default": "./src/sys/node-tls.ts"
     },
     "#crypto": {
       "native": "@hyperts/sys/crypto",
-      "default": "node:crypto"
+      "default": "./src/sys/node-crypto.ts"
     },
     "#url": {
       "native": "@hyperts/sys/url",
-      "default": "node:url"
+      "default": "./src/sys/node-url.ts"
     },
     "#buffer": {
       "native": "@hyperts/sys/buffer",
-      "default": "node:buffer"
+      "default": "./src/sys/node-buffer.ts"
     }
   },
   "engines": {

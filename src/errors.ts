@@ -205,11 +205,13 @@ function parsePositiveDecimalInt(raw: string): number | undefined {
   return value > 0 ? value : undefined
 }
 
+export type Utf8Decoder = InstanceType<typeof TextDecoder>
+
 export function parseDiagnosticFields(
   bytes: Uint8Array,
   start: number,
   end: number,
-  decoder: TextDecoder,
+  decoder: Utf8Decoder,
 ): PgDiagnosticFields {
   let severityNonLocalized: string | undefined = undefined
   let severityLocalized: string | undefined = undefined
