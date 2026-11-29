@@ -362,6 +362,38 @@ const compat = createHyperSqlCompatClient(pool)
 const res = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array' })
 ```
 
+## Benchmarks
+
+Measured head-to-head against `node-postgres` (`pg` `8.23.1`) on the same live Docker PostgreSQL 17 container (`sslmode=disable`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`, 3-round medians at load `{2.14, 2.83, 2.91}`):
+
+| Workload | `pg` `8.23.1` (Node 24) | `hyper-pg` (Node 24) | `hyper-pg` (HyperTS Native `--release`) |
+| --- | ---: | ---: | ---: |
+| **1. Sequential prepared (5,000 queries)** | 836 ms *(5,981 ops/s)* | 859 ms *(5,821 ops/s)* | **838 ms** *(5,967 ops/s; min 829 ms)* |
+| **2. Pipelined / Batch 50×100 (5,000 queries)** | 850 ms *(5,882 ops/s)* | 27 ms *(185,185 ops/s, **31x** vs `pg`)* | **22 ms** *(227,273 ops/s, **39x** vs `pg`)* |
+| **3. Decode wide rows (10,000 × 7 cols, `rowMode: 'array'`)** | 12 ms *(833k rows/s)* | **12 ms** *(833k rows/s)* | 14 ms *(714k rows/s; min 13 ms)* |
+| **Total wall time** (`/usr/bin/time -p`) | 1.74 s | 1.01 s | **0.88 s** *(**2.0x** faster than `pg`)* |
+| **Total client CPU (user + sys)** | 0.25 s + 0.15 s = **0.40 s** | 0.37 s + 0.09 s = **0.46 s** | **0.07 s + 0.07 s = 0.14 s** *(**3.3x** less CPU than Node, **2.9x** less than `pg`)* |
+
+Notes:
+- **Sequential 5k** is ~85% Docker loopback TCP RTT + PostgreSQL server latency.
+- **Pipelined 50×100**: `hyper-pg` sends true PostgreSQL v3.0 wire pipelines (`client.pipeline()`); `pg` has no wire pipelining and serializes queued `Promise.all` queries internally.
+- **Wide rows** decode `int4`, `int8`, `numeric`, `text`, `uuid`, `timestamptz`, and `bool`. `hyper-pg` decodes binary wire frames in-place into `BigInt`, base-10000 `numeric`, formatted `uuid`, and `Date`, whereas `pg` returns `int8`, `numeric`, and `uuid` as raw text strings.
+
+Run the benchmark locally against any PostgreSQL server:
+
+```bash
+# Node 24
+PG_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" \
+  node bench/bench-node.ts
+
+# HyperTS Native (--release)
+mkdir -p .hyperts
+printf '{"extends":"../tsconfig.json","include":[],"files":["../bench/bench-native.ts"]}\n' > .hyperts/tsconfig.bench.json
+npx hyperts build .hyperts/tsconfig.bench.json --out .hyperts/hyperpg-bench --release
+PG_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" \
+  .hyperts/hyperpg-bench/app-release
+```
+
 ## Development & Test Commands
 
 ```bash
