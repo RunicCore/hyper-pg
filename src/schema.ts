@@ -109,19 +109,19 @@ export function pgValueToWire(value: PgValue): unknown {
   if (value instanceof Uint8Array) {
     return Buffer.from(value).toString('base64')
   }
-  if (Array.isArray(value)) {
-    const out: unknown[] = []
-    for (let i = 0; i < value.length; i++) {
-      const elem = value[i]
-      out.push(elem === undefined ? null : pgValueToWire(elem))
+  if ('months' in value) {
+    return {
+      months: value.months,
+      days: value.days,
+      microseconds: value.microseconds.toString(),
     }
-    return out
   }
-  return {
-    months: value.months,
-    days: value.days,
-    microseconds: value.microseconds.toString(),
+  const out: unknown[] = []
+  for (let i = 0; i < value.length; i++) {
+    const elem = value[i]
+    out.push(elem === undefined ? null : pgValueToWire(elem))
   }
+  return out
 }
 
 export function pgRowToWireObject(

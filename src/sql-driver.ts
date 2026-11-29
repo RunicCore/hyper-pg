@@ -267,7 +267,10 @@ class HyperSqlCompatAdapter implements HyperSqlCompatClient {
   }
 
   async query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult> {
-    const res = await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
+    const res =
+      this.target instanceof PgPool
+        ? await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
+        : await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
     return {
       rows: res.rawRows,
       rowCount: res.rowCount,
