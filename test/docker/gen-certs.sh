@@ -83,5 +83,60 @@ openssl x509 -req -days 365 \
 
 chmod 600 "$OUT_DIR/wrong.key"
 
+# 5. Separate untrusted self-signed CA for negative verify-ca testing
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout "$OUT_DIR/untrusted-ca.key" \
+  -out "$OUT_DIR/untrusted-ca.crt" \
+  -subj "/CN=hyperpg-untrusted-ca" >/dev/null 2>&1
+
+chmod 600 "$OUT_DIR/untrusted-ca.key"
+
+# 6. Expired server cert (2020-01-01 to 2020-01-02) signed by ca.crt via ephemeral openssl ca dir
+CA_TMP_DIR="$OUT_DIR/.ca-expired-tmp"
+mkdir -p "$CA_TMP_DIR/newcerts"
+: > "$CA_TMP_DIR/index.txt"
+echo "1001" > "$CA_TMP_DIR/serial"
+
+cat > "$CA_TMP_DIR/ca.cnf" <<EOF
+[ca]
+default_ca = CA_default
+
+[CA_default]
+dir = $CA_TMP_DIR
+database = \$dir/index.txt
+new_certs_dir = \$dir/newcerts
+serial = \$dir/serial
+default_md = sha256
+policy = policy_anything
+x509_extensions = v3_expired
+unique_subject = no
+
+[policy_anything]
+commonName = supplied
+
+[v3_expired]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+EOF
+
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$OUT_DIR/expired.key" \
+  -out "$OUT_DIR/expired.csr" \
+  -subj "/CN=localhost" >/dev/null 2>&1
+
+openssl ca -config "$CA_TMP_DIR/ca.cnf" \
+  -cert "$OUT_DIR/ca.crt" \
+  -keyfile "$OUT_DIR/ca.key" \
+  -in "$OUT_DIR/expired.csr" \
+  -out "$OUT_DIR/expired.crt" \
+  -startdate 20200101000000Z \
+  -enddate 20200102000000Z \
+  -batch -notext >/dev/null 2>&1
+
+chmod 600 "$OUT_DIR/expired.key"
+
+rm -rf "$CA_TMP_DIR"
 rm -f "$OUT_DIR"/*.csr "$OUT_DIR"/*.ext "$OUT_DIR"/*.srl
 echo "Generated test TLS certificates in $OUT_DIR"
