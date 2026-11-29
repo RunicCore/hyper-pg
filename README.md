@@ -13,9 +13,31 @@ Full-featured PostgreSQL wire protocol v3.0 client written in strict TypeScript 
 - **Pooling & HA:** Single-realm `PgPool` with idle shrinking, jittered `maxLifetimeMs` replenishment, release hygiene (`ROLLBACK`, `RESET ALL`, `DISCARD ALL`), PgBouncer transaction-pooling mode, and all 6 libpq `targetSessionAttrs` multi-host HA modes.
 - **Optional HyperTS subpaths & SQL seam:** `hyper-pg/realms`, `hyper-pg/di`, `hyper-pg/schema`, plus core `createPgSqlDriver()` / `createHyperSqlCompatClient()` for `@exprtlabs/hyper-sql`.
 
-## Installation & Local Linking
+## Runtime Compatibility (Node.js vs HyperTS)
 
-`hyper-pg` is a private ESM TypeScript package targeting Node.js `>=24` and HyperTS native. Conditional package `#imports` (`#net`, `#tls`, `#crypto`, `#url`, `#buffer`) resolve automatically to `@hyperts/sys/*` under `"native"` builds and to `node:*` under Node.js 24+.
+Core `hyper-pg` has **zero runtime dependencies** and builds and runs in plain Node.js without installing any `@hyperts/*` packages. The optional subpaths and native compilation require their matching `@hyperts/*` peer packages:
+
+| Entrypoint / Feature | Plain Node.js (no `@hyperts/*`) | HyperTS Native | Notes |
+| --- | --- | --- | --- |
+| `hyper-pg` (`PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `copyIn`/`copyOut`, `PgListener`, `TypeRegistry`, `createPgSqlDriver`, `createHyperSqlCompatClient`, 6-mode HA, TLS/ALPN/SCRAM, PgBouncer) | **Yes** | **Yes** | Uses built-in `node:*` modules in Node (`dist/index.js`) and `@hyperts/sys/*` under `"native"` builds. |
+| `hyper-pg/realms` (`PgRealmHandle`) | **HyperTS only** | **Yes** | Requires `@hyperts/threads` (`realmLocal`, `freeze`/`build`, `serve`). Designed for HyperTS multi-threaded worker realms. |
+| `hyper-pg/di` (`PgModule`, `PG_POOL`, `ManagedPgLifecycle`) | Requires `@hyperts/di` | **Yes** | Optional peer dependency `@hyperts/di`. |
+| `hyper-pg/schema` (`typedQuery`, `typedOne`, `typedMaybeOne`, `PgBytes`) | Requires `@hyperts/schema` + explicit `plan` | **Yes** (auto `plan`) | Omitting the 5th `plan` argument relies on the **HyperTS compiler** to synthesize `PlanOf<TRow>` at compile time. In plain Node.js without the HyperTS compiler, pass an explicit `PlanOf<TRow>` as the 5th argument. |
+| Standalone native binary (`hyperts build`) | **HyperTS only** | **Yes** | Requires `@hyperts/compiler` and `@hyperts/sys`. |
+
+## Installation, Building & Publishing
+
+Core `hyper-pg` compiles to standalone ESM JavaScript + `.d.ts` files (`dist/`) with **no `@hyperts/*` packages required**:
+
+```bash
+# Build standalone Node.js dist/ (works without any @hyperts/* packages installed)
+npm run build
+
+# Pack or publish (prepublishOnly runs `npm run build`; remove `"private": true` in package.json before publishing to npm)
+npm pack
+```
+
+For local monorepo development with HyperTS native builds and optional subpaths:
 
 ```bash
 # Link local @hyperts/* workspace packages and TypeScript into node_modules
@@ -174,7 +196,7 @@ const bouncerPool = new PgPool({
 })
 ```
 
-### HyperTS Multi-Realm (`hyper-pg/realms`)
+### HyperTS Multi-Realm (`hyper-pg/realms`) *(Requires `@hyperts/threads`)*
 
 ```ts
 import { build, freeze, realmLocal, serve } from '@hyperts/threads'
@@ -195,7 +217,7 @@ const server = await serve({ port: 8080, realms: 4 }, async () => {
 // On server.close(), each realm automatically calls [Symbol.asyncDispose]() -> pool.close()
 ```
 
-### Dependency Injection (`hyper-pg/di`)
+### Dependency Injection (`hyper-pg/di`) *(Requires `@hyperts/di`)*
 
 ```ts
 import { Module, start } from '@hyperts/di'
@@ -213,7 +235,7 @@ await pool.query('SELECT 1')
 await container.close() // closes pool via ManagedPgLifecycle.onApplicationShutdown()
 ```
 
-### Typed Schema Queries (`hyper-pg/schema`)
+### Typed Schema Queries (`hyper-pg/schema`) *(Requires `@hyperts/schema`; auto-plan requires HyperTS compiler)*
 
 ```ts
 import { typedOne, type PgBytes } from 'hyper-pg/schema'
@@ -225,7 +247,8 @@ interface Account {
   readonly keyHash: PgBytes
 }
 
-// HyperTS fills the trailing `plan` argument at build time (Node callers can pass an explicit PlanOf<Account>)
+// HyperTS compiler fills the 5th `plan` argument automatically at build time.
+// In plain Node.js (without the HyperTS compiler), pass an explicit PlanOf<Account> as the 5th argument.
 const account = await typedOne<Account>(
   pool,
   'SELECT id, email, created_at AS "createdAt", key_hash AS "keyHash" FROM accounts WHERE id = $1',
@@ -233,7 +256,99 @@ const account = await typedOne<Account>(
 )
 ```
 
-### `@exprtlabs/hyper-sql` Driver Seam (`PgSqlDriver`)
+### Using Optional Subpaths Together *(HyperTS Framework)*
+
+Because `PgPool`, `PgClient`, `PgTransaction`, and `PgRealmHandle` all implement `PgQueryable`, the optional subpaths compose directly.
+
+#### DI + Schema (single-realm service)
+
+```ts
+import { Module, describeClass, start } from '@hyperts/di'
+import type { PgPool } from 'hyper-pg'
+import { PG_POOL, PgModule } from 'hyper-pg/di'
+import { typedOne, typedQuery } from 'hyper-pg/schema'
+
+interface Account {
+  readonly id: bigint
+  readonly email: string
+  readonly balance: string
+}
+
+class AccountRepo {
+  private readonly pool: PgPool
+  constructor(pool: PgPool) {
+    this.pool = pool
+  }
+
+  getById(id: bigint): Promise<Account> {
+    return typedOne<Account>(
+      this.pool,
+      'SELECT id, email, balance FROM accounts WHERE id = $1',
+      [id],
+    )
+  }
+
+  listTop(limit: number): Promise<Account[]> {
+    return typedQuery<Account>(
+      this.pool,
+      'SELECT id, email, balance FROM accounts ORDER BY id LIMIT $1',
+      [limit],
+    )
+  }
+}
+describeClass(AccountRepo, { params: [PG_POOL] })
+
+class AppModule {}
+Module({
+  imports: [PgModule.forRoot({ url: 'postgres://app:secret@127.0.0.1:5432/mydb', max: 10 })],
+  providers: [AccountRepo],
+})(AppModule)
+
+const container = await start(AppModule)
+try {
+  const repo = container.get<AccountRepo>(AccountRepo)
+  const account = await repo.getById(1n)
+  console.log(account.email)
+} finally {
+  await container.close() // ManagedPgLifecycle drains and closes PgPool automatically
+}
+```
+
+#### Realms + Schema (multi-realm HyperTS server)
+
+```ts
+import { build, freeze, realmLocal, serve } from '@hyperts/threads'
+import { PgRealmHandle, type RealmPgConfig } from 'hyper-pg/realms'
+import { typedMaybeOne } from 'hyper-pg/schema'
+
+interface UserRow {
+  readonly id: bigint
+  readonly name: string
+}
+
+// Share immutable config across worker realms (4 connections per realm)
+const cfg = freeze(
+  build((): RealmPgConfig => ({
+    url: 'postgres://app:secret@127.0.0.1:5432/mydb',
+    max: 4,
+    pgbouncerMode: true,
+  })),
+)
+const db = realmLocal(() => new PgRealmHandle(cfg))
+
+const server = await serve({ port: 8080, realms: 4 }, async () => {
+  // PgRealmHandle implements PgQueryable, so it plugs straight into hyper-pg/schema
+  const user = await typedMaybeOne<UserRow>(
+    db.get(),
+    'SELECT id, name FROM users WHERE id = $1',
+    [1n],
+  )
+  return new Response(user !== undefined ? user.name : 'not found')
+})
+// If you also use @hyperts/di inside each realm, bind { provide: PG_POOL, useFactory: () => db.get().pool() }
+```
+
+### `@exprtlabs/hyper-sql` Driver Seam (`PgSqlDriver`) *(Works in both Node.js and HyperTS)*
 
 ```ts
 import { createHyperSqlCompatClient, createPgSqlDriver } from 'hyper-pg'
@@ -250,14 +365,22 @@ const res = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array' 
 ## Development & Test Commands
 
 ```bash
-# Dual strict typecheck (HyperTS native conditions + Node 24 exactOptionalPropertyTypes)
+# Build standalone Node.js dist/ (requires zero @hyperts/* packages)
+npm run build
+
+# Dual strict typecheck (HyperTS native conditions + Node 24)
 npm run typecheck
 
-# In-process unit test suite (Node 24+)
+# In-process unit test suite (100 tests)
 npm test
 
-# Docker PostgreSQL 17 integration suite
-npm run test:integration
+# Offline conformance suite (libpq URI, 1-byte TCP fragmentation fuzz, libpq_pipeline)
+npm run test:conformance
+
+# Live Docker PostgreSQL 17 standalone, HA, and 5-container TLS/SCRAM/PgBouncer conformance suites
+./test/docker/run-standalone.sh
+./test/docker/run-ha.sh
+./test/docker/run-conformance.sh
 ```
 
 See [API.md](./API.md) for the complete public API reference, configuration tables, OID type mappings, and structured error code catalog.

@@ -4,38 +4,59 @@
   "private": true,
   "description": "Full-featured strict TypeScript PostgreSQL wire v3.0 client for HyperTS and Node.js",
   "type": "module",
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "API.md"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./realms": "./src/realms.ts",
-    "./di": "./src/di.ts",
-    "./schema": "./src/schema.ts"
+    ".": {
+      "native": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./realms": {
+      "native": "./src/realms.ts",
+      "default": "./src/realms.ts"
+    },
+    "./di": {
+      "native": "./src/di.ts",
+      "default": "./src/di.ts"
+    },
+    "./schema": {
+      "native": "./src/schema.ts",
+      "default": "./src/schema.ts"
+    }
   },
   "imports": {
     "#net": {
       "native": "@hyperts/sys/net",
-      "default": "./src/sys/node-net.ts"
+      "default": "./src/sys/node-net.js"
     },
     "#tls": {
       "native": "@hyperts/sys/tls",
-      "default": "./src/sys/node-tls.ts"
+      "default": "./src/sys/node-tls.js"
     },
     "#crypto": {
       "native": "@hyperts/sys/crypto",
-      "default": "./src/sys/node-crypto.ts"
+      "default": "./src/sys/node-crypto.js"
     },
     "#url": {
       "native": "@hyperts/sys/url",
-      "default": "./src/sys/node-url.ts"
+      "default": "./src/sys/node-url.js"
     },
     "#buffer": {
       "native": "@hyperts/sys/buffer",
-      "default": "./src/sys/node-buffer.ts"
+      "default": "./src/sys/node-buffer.js"
     }
   },
   "engines": {
     "node": ">=24"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "test": "node --test \"test/unit/**/*.test.ts\"",
     "test:conformance": "node --test \"test/conformance/libpq-uri.test.ts\" \"test/conformance/wire-fuzz.test.ts\" \"test/conformance/pipeline.test.ts\"",

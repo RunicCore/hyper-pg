@@ -327,9 +327,11 @@ const compat = createHyperSqlCompatClient(pool)
 const compatRes = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array' })
 ```
 
-## 10. Optional Subpath: `hyper-pg/realms`
+## 10. Optional Subpath: `hyper-pg/realms` *(HyperTS Only — Requires `@hyperts/threads`)*
 
-Imports `@hyperts/threads` only. Exports `PgRealmHandle`, `realmConfigToPoolConfig`, and pure-data `RealmPgConfig` (safe for `freeze(build(...))`).
+> **HyperTS access required:** This subpath imports `@hyperts/threads` and is designed for HyperTS multi-threaded worker realms (`realmLocal`, `freeze`/`build`, `serve`). Plain Node.js apps should use `PgPool` from core `hyper-pg` directly.
+
+Exports `PgRealmHandle`, `realmConfigToPoolConfig`, and pure-data `RealmPgConfig` (safe for `freeze(build(...))`).
 
 ```ts
 import { build, freeze, realmLocal, serve } from '@hyperts/threads'
@@ -355,9 +357,9 @@ const server = await serve({ port: 8080, realms: 4 }, async () => {
 - `PgRealmHandle.pool()` lazily constructs `PgPool` on first access inside each realm (zero I/O in `realmLocal` `make`) and throws `PgConnectionError (1005)` after disposal.
 - `PgRealmHandle[Symbol.asyncDispose]()` calls `close()` automatically on realm shutdown.
 
-## 11. Optional Subpath: `hyper-pg/di`
+## 11. Optional Subpath: `hyper-pg/di` *(Requires `@hyperts/di`)*
 
-Imports `@hyperts/di` only. Zero decorators and zero `bind<T>`. Exports `PG_POOL` (`Symbol.for('hyper-pg:pool')`), `PgModule`, and `ManagedPgLifecycle`.
+> **Optional peer dependency:** Imports `@hyperts/di` only. Zero decorators and zero `bind<T>`. Exports `PG_POOL` (`Symbol.for('hyper-pg:pool')`), `PgModule`, and `ManagedPgLifecycle`.
 
 ```ts
 import { Module, describeClass, start } from '@hyperts/di'
@@ -389,7 +391,9 @@ console.log(await repo.count())
 await container.close() // closes PgPool via ManagedPgLifecycle.onApplicationShutdown()
 ```
 
-## 12. Optional Subpath: `hyper-pg/schema`
+## 12. Optional Subpath: `hyper-pg/schema` *(Requires `@hyperts/schema`; auto-plan requires HyperTS compiler)*
+
+> **HyperTS compiler note:** Omitting the 5th `plan` argument (`typedQuery<T>(target, sql, params)`) relies on the **HyperTS compiler** to synthesize `PlanOf<T>` at compile time. In plain Node.js without the HyperTS compiler, pass an explicit `PlanOf<T>` built with `@hyperts/schema` as the 5th argument (or `typedQuery` throws `PgSchemaError` `6002`).
 
 Imports `@hyperts/schema` only. Exports `PgBytesSerde`, `PgBytes`, `pgValueToWire`, `pgRowToWireObject`, `decodeResultRows`, `typedQuery`, `typedOne`, `typedMaybeOne`, and `PgQueryable`.
 
