@@ -1729,7 +1729,7 @@ export function encodeArrayBinary(
     if (probe.length === 0) {
       break
     }
-    const first = probe[0]
+    const first: PgParam | undefined = probe[0]
     probe = first === undefined ? null : unwrapParam(first)
   }
 
