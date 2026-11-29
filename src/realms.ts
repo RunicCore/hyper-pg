@@ -3,6 +3,13 @@
 
 import type { Shared } from '@hyperts/threads'
 import type {
+  PipelineItem,
+  PipelineItemResult,
+  QueryOptions,
+  QueryResult,
+  SimpleQueryResult,
+} from './client/types.ts'
+import type {
   ChannelBindingMode,
   PgPoolConfig,
   PreparedStatementsConfig,
@@ -14,6 +21,7 @@ import type {
 } from './config.ts'
 import { PG_ERR_CLOSED, pgConnectionError } from './errors.ts'
 import { PgPool } from './pool/pool.ts'
+import type { PgParam } from './types/values.ts'
 
 export interface RealmPgConfig {
   readonly url?: string | undefined
@@ -168,6 +176,34 @@ export class PgRealmHandle {
       this.instance = new PgPool(realmConfigToPoolConfig(this.cfg))
     }
     return this.instance
+  }
+
+  query(
+    sql: string,
+    params?: readonly PgParam[],
+    opts?: QueryOptions,
+  ): Promise<QueryResult> {
+    return this.pool().query(sql, params, opts)
+  }
+
+  simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
+    return this.pool().simple(sql, opts)
+  }
+
+  pipeline(
+    items: readonly PipelineItem[],
+    opts?: QueryOptions,
+  ): Promise<readonly PipelineItemResult[]> {
+    return this.pool().pipeline(items, opts)
+  }
+
+  async queryScalar(sql: string): Promise<string> {
+    const res = await this.pool().query(sql, [], { rowMode: 'array' })
+    const firstRow = res.rawRows[0]
+    if (firstRow === undefined || firstRow.length === 0) {
+      return ''
+    }
+    return String(firstRow[0])
   }
 
   get isClosed(): boolean {
