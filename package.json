@@ -38,6 +38,7 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.node.json",
     "test": "node --test \"test/unit/**/*.test.ts\"",
+    "test:conformance": "node --test \"test/conformance/libpq-uri.test.ts\" \"test/conformance/wire-fuzz.test.ts\" \"test/conformance/pipeline.test.ts\"",
     "test:integration": "node --test \"test/integration/**/*.test.ts\""
   },
   "dependencies": {
