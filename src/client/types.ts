@@ -55,6 +55,11 @@ export type NoticeListener = (notice: PgDiagnosticFields) => void
 export type NotificationListener = (notification: NotificationEvent) => void
 export type ErrorListener = (error: PgError) => void
 
+export interface AcquiredExclusiveSession {
+  readonly session: PgExclusiveSession
+  readonly release: () => void
+}
+
 export interface PgExclusiveSession {
   readonly txStatus: PgTxStatus
   readonly registry: TypeRegistry

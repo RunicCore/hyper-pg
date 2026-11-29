@@ -67,9 +67,8 @@ export function sendCancelRequest(
             finish()
             return
           }
-          socket.end(undefined, undefined, () => {
-            finish()
-          })
+          socket.once('finish', finish)
+          socket.end()
         })
       } catch {
         finish()

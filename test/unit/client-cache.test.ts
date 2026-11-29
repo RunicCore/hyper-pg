@@ -493,7 +493,9 @@ describe('parseCommandCompleteTag', () => {
 
 describe('PgClient startup, auth, and async messages', () => {
   it('sends mandatory UTF8/ISO startup params, completes SCRAM-SHA-256, and dispatches async notices/notifications', async () => {
-    let seenStartupParams: ReadonlyMap<string, string> | undefined = undefined
+    const seen: { startupParams: ReadonlyMap<string, string> | undefined } = {
+      startupParams: undefined,
+    }
     const password = 'secret-password'
     const salt = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
     const iterations = 4096
@@ -507,7 +509,7 @@ describe('PgClient startup, auth, and async messages', () => {
         reader.push(chunk)
         const startup = reader.readStartupOrCancel()
         if (startup !== null && startup.kind === 'startup') {
-          seenStartupParams = startup.params
+          seen.startupParams = startup.params
           sock.write(msgAuthSasl(['SCRAM-SHA-256']))
         }
 
@@ -578,11 +580,11 @@ describe('PgClient startup, auth, and async messages', () => {
 
     try {
       await client.connect()
-      assert.equal(seenStartupParams?.get('client_encoding'), 'UTF8')
-      assert.equal(seenStartupParams?.get('DateStyle'), 'ISO, MDY')
-      assert.equal(seenStartupParams?.get('user'), 'alice')
-      assert.equal(seenStartupParams?.get('database'), 'mydb')
-      assert.equal(seenStartupParams?.get('application_name'), 'hyper-pg-test')
+      assert.equal(seen.startupParams?.get('client_encoding'), 'UTF8')
+      assert.equal(seen.startupParams?.get('DateStyle'), 'ISO, MDY')
+      assert.equal(seen.startupParams?.get('user'), 'alice')
+      assert.equal(seen.startupParams?.get('database'), 'mydb')
+      assert.equal(seen.startupParams?.get('application_name'), 'hyper-pg-test')
       assert.equal(client.backendPid, 12345)
       assert.equal(client.backendSecretKey, 67890)
       assert.equal(client.getParameterStatus('server_version'), '17.0')
