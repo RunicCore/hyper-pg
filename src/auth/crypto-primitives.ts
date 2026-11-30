@@ -1,8 +1,6 @@
 import { Buffer } from '#buffer'
-import { createHash, randomBytes } from '#crypto'
+import { createHash, createHmac, pbkdf2Sync, randomBytes } from '#crypto'
 import { PG_ERR_AUTH_FAILED, pgConnectionError } from '../errors.ts'
-
-const HMAC_SHA256_BLOCK_SIZE = 64
 
 function copyToUint8Array(src: Uint8Array): Uint8Array {
   const out = new Uint8Array(src.length)
@@ -24,19 +22,8 @@ export function hashWithAlgorithm(
 }
 
 export function hmacSha256(key: Uint8Array, message: Uint8Array): Uint8Array {
-  const normalizedKey = key.length > HMAC_SHA256_BLOCK_SIZE ? sha256(key) : key
-  const ipad = new Uint8Array(HMAC_SHA256_BLOCK_SIZE)
-  const opad = new Uint8Array(HMAC_SHA256_BLOCK_SIZE)
-
-  for (let i = 0; i < HMAC_SHA256_BLOCK_SIZE; i++) {
-    const kb = i < normalizedKey.length ? (normalizedKey[i] ?? 0) : 0
-    ipad[i] = kb ^ 0x36
-    opad[i] = kb ^ 0x5c
-  }
-
-  const inner = createHash('sha256').update(ipad).update(message).digest()
-  const outer = createHash('sha256').update(opad).update(inner).digest()
-  return copyToUint8Array(outer)
+  const digest = createHmac('sha256', key).update(message).digest()
+  return copyToUint8Array(digest)
 }
 
 export function pbkdf2Sha256(
@@ -50,22 +37,8 @@ export function pbkdf2Sha256(
       `Invalid PBKDF2 iteration count: ${iterations}`,
     )
   }
-
-  const saltBlock = new Uint8Array(salt.length + 4)
-  saltBlock.set(salt, 0)
-  saltBlock[salt.length + 3] = 1
-
-  let u = hmacSha256(password, saltBlock)
-  const out = copyToUint8Array(u)
-
-  for (let i = 1; i < iterations; i++) {
-    u = hmacSha256(password, u)
-    for (let j = 0; j < out.length; j++) {
-      out[j] = (out[j] ?? 0) ^ (u[j] ?? 0)
-    }
-  }
-
-  return out
+  const derived = pbkdf2Sync(password, salt, iterations, 32, 'sha256')
+  return copyToUint8Array(derived)
 }
 
 export function xorBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
