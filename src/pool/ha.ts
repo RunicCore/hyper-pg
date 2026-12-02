@@ -181,7 +181,7 @@ export async function connectWithHa(
   const endpoints = formatEndpointList(config.hosts)
   throw pgConnectionError(
     PG_ERR_NO_MATCHING_HOST,
-    `No PostgreSQL host matched targetSessionAttrs='${mode}'`,
+    `No PostgreSQL host matched targetSessionAttrs='${mode}'${lastErr.value !== undefined ? `: ${lastErr.value.message}` : ''}`,
     endpoints.length > 0 ? endpoints : undefined,
     lastErr.value !== undefined ? { cause: lastErr.value } : undefined,
   )

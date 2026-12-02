@@ -187,7 +187,7 @@ function msgCopyDone(): Uint8Array {
 }
 
 function readCStringAt(buf: Uint8Array, pos: number): { readonly value: string; readonly next: number } {
-  const nul = U8x16.findByte(buf, 0, pos)
+  const nul = U8x16.findByte(buf, pos, 0)
   const end = nul === -1 ? buf.length : nul
   return { value: new TextDecoder().decode(buf.subarray(pos, end)), next: end + 1 }
 }
@@ -534,8 +534,8 @@ describe('#simd U8x16.findByte CString & PG array lexer boundaries', () => {
       buf.fill(65) // 'A'
       buf[pos] = 0
       assert.equal(U8x16.findByte(buf, 0, 0), pos)
-      assert.equal(U8x16.findByte(buf, 0, pos), pos)
-      assert.equal(U8x16.findByte(buf, 0, pos + 1), -1)
+      assert.equal(U8x16.findByte(buf, pos, 0), pos)
+      assert.equal(U8x16.findByte(buf, pos + 1, 0), -1)
     }
 
     // WireDecoder CString scans across 15/16/17-byte boundaries for ParameterStatus, RowDescription, ErrorResponse

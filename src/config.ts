@@ -204,10 +204,8 @@ function percentDecode(raw: string, label: string, decoderBox: DecoderBox): stri
       i = end
     }
   }
-  if (decoderBox.value === undefined) {
-    decoderBox.value = new TextDecoder()
-  }
-  return decoderBox.value.decode(new Uint8Array(bytes))
+  void decoderBox
+  return Buffer.from(bytes).toString('utf8')
 }
 
 function parsePortString(raw: string): number {

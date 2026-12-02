@@ -241,7 +241,7 @@ export function parseDiagnosticFields(
       break
     }
     pos += 1
-    const nulPos = U8x16.findByte(bytes, 0, pos)
+    const nulPos = pos >= bytes.length ? -1 : U8x16.findByte(bytes, pos, 0)
     if (nulPos === -1 || nulPos >= end) {
       throw pgProtocolError(PG_ERR_INVALID_MESSAGE, 'Unterminated diagnostic field string')
     }

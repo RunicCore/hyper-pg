@@ -64,7 +64,7 @@ function parseFormatCode(value: number): PgFormatCode {
 }
 
 function readCStringEnd(buf: Uint8Array, pos: number, end: number): number {
-  const nulPos = U8x16.findByte(buf, 0, pos)
+  const nulPos = pos >= buf.length ? -1 : U8x16.findByte(buf, pos, 0)
   if (nulPos === -1 || nulPos >= end) {
     throw pgProtocolError(PG_ERR_INVALID_MESSAGE, 'Unterminated C-string in PostgreSQL wire message')
   }
