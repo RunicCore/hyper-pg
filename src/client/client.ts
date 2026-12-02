@@ -307,6 +307,9 @@ export class PgClient {
   private activeReject: ((err: Error) => void) | undefined = undefined
   private pendingCloseStatements: string[] = []
   private queueTail: Promise<void> = Promise.resolve()
+  private queueTicketSeq = 0
+  private activeQueueTicket = 0
+  private activeQueueRelease: (() => void) | undefined = undefined
 
   private fatalError: PgError | undefined = undefined
   private connected = false
@@ -685,11 +688,11 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const release = await this.acquireQueueTurn()
+    const ticket = await this.acquireQueueTurn()
     try {
       return await this.executeQueryDirect(sql, params ?? [], opts)
     } finally {
-      release()
+      this.releaseQueueTurn(ticket)
     }
   }
 
@@ -700,11 +703,11 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const release = await this.acquireQueueTurn()
+    const ticket = await this.acquireQueueTurn()
     try {
       return await this.executeSimpleDirect(sql, opts)
     } finally {
-      release()
+      this.releaseQueueTurn(ticket)
     }
   }
 
@@ -721,11 +724,11 @@ export class PgClient {
     if (items.length === 0) {
       return []
     }
-    const release = await this.acquireQueueTurn()
+    const ticket = await this.acquireQueueTurn()
     try {
       return await this.executePipelineDirect(items, opts)
     } finally {
-      release()
+      this.releaseQueueTurn(ticket)
     }
   }
 
@@ -740,16 +743,16 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const release = await this.acquireQueueTurn()
+    const ticket = await this.acquireQueueTurn()
     try {
       return await this.executePrepareDirect(sql, paramOids ?? [], opts)
     } finally {
-      release()
+      this.releaseQueueTurn(ticket)
     }
   }
 
   async registerTypes(typeNames: readonly string[]): Promise<void> {
-    const release = await this.acquireQueueTurn()
+    const ticket = await this.acquireQueueTurn()
     try {
       this.ensureReady()
       if (this._txStatus !== 'I') {
@@ -776,7 +779,7 @@ export class PgClient {
         }
       }
     } finally {
-      release()
+      this.releaseQueueTurn(ticket)
     }
   }
 
@@ -784,7 +787,7 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const release = await this.acquireQueueTurn()
+    const ticket = await this.acquireQueueTurn()
     try {
       this.ensureReady()
       const session: PgExclusiveSession = new ClientExclusiveSession(
@@ -803,9 +806,9 @@ export class PgClient {
         () => this.sendCancelRequest(),
         (err) => this.destroy(err),
       )
-      return { session, release }
+      return { session, release: () => this.releaseQueueTurn(ticket) }
     } catch (err) {
-      release()
+      this.releaseQueueTurn(ticket)
       throw err
     }
   }
@@ -974,22 +977,28 @@ export class PgClient {
     return this.socket
   }
 
-  private async acquireQueueTurn(): Promise<() => void> {
+  private async acquireQueueTurn(): Promise<number> {
     const previous = this.queueTail
     const releaser: { fn: (() => void) | undefined } = { fn: undefined }
     const next = new Promise<void>((resolve) => {
       releaser.fn = resolve
     })
     this.queueTail = next
+    const ticket = ++this.queueTicketSeq
 
     await previous
-    let released = false
-    return (): void => {
-      if (released) return
-      released = true
-      if (releaser.fn !== undefined) {
-        releaser.fn()
-      }
+    this.activeQueueTicket = ticket
+    this.activeQueueRelease = releaser.fn
+    return ticket
+  }
+
+  private releaseQueueTurn(ticket: number): void {
+    if (this.activeQueueTicket !== ticket) return
+    const fn = this.activeQueueRelease
+    this.activeQueueRelease = undefined
+    this.activeQueueTicket = 0
+    if (fn !== undefined) {
+      fn()
     }
   }
 
@@ -2042,7 +2051,7 @@ export class PgClient {
                   )
                 }
                 return (async (): Promise<QueryResult> => {
-                  const release = await owner.acquireQueueTurn()
+                  const ticket = await owner.acquireQueueTurn()
                   try {
                     const execCancel = owner.beginCancellation(execOpts)
                     try {
@@ -2185,7 +2194,7 @@ export class PgClient {
                       execCancel.cleanup()
                     }
                   } finally {
-                    release()
+                    owner.releaseQueueTurn(ticket)
                   }
                 })()
               },
@@ -2195,7 +2204,7 @@ export class PgClient {
                 }
                 closedStmt = true
                 return (async (): Promise<void> => {
-                  const release = await owner.acquireQueueTurn()
+                  const ticket = await owner.acquireQueueTurn()
                   try {
                     if (owner.closed || owner.fatalError !== undefined || owner.socket === undefined) {
                       return
@@ -2230,7 +2239,7 @@ export class PgClient {
                       )
                     }
                   } finally {
-                    release()
+                    owner.releaseQueueTurn(ticket)
                   }
                 })()
               },
