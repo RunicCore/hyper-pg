@@ -61,7 +61,6 @@ interface PoolEntry {
   readonly client: PgClient
   readonly createdAtMs: number
   readonly maxLifetimeAtMs: number
-  readonly detachErrorListener: () => void
   lastUsedAtMs: number
   idleTimer: ReturnType<typeof setTimeout> | undefined
   lifetimeTimer: ReturnType<typeof setTimeout> | undefined
@@ -115,6 +114,7 @@ export class PgPool {
   private readonly random: () => number
 
   private readonly allEntries = new Set<PoolEntry>()
+  private readonly entryDetachFns = new Map<PoolEntry, () => void>()
   private readonly idleEntries: PoolEntry[] = []
   private readonly waiters: PoolWaiter[] = []
   private readonly registeredNamedOids = new Map<string, number>()
@@ -391,7 +391,7 @@ export class PgPool {
         const entry = remaining[i]
         if (entry === undefined) continue
         this.clearEntryTimers(entry)
-        entry.detachErrorListener()
+        this.detachEntry(entry)
         entry.retired = true
         this.allEntries.delete(entry)
         entry.client.destroy(closedErr)
@@ -417,30 +417,34 @@ export class PgPool {
         ? createdAtMs + Math.max(1, Math.round(this.config.maxLifetimeMs * (0.9 + this.random() * 0.2)))
         : 0
 
-    const entryHolder: { value: PoolEntry | undefined } = { value: undefined }
-    const pool = this
-    const detachErrorListener = client.onError(() => {
-      const current = entryHolder.value
-      if (current === undefined || current.retired || current.inUse) {
-        return
-      }
-      pool.removeIdleEntry(current)
-      pool.retireEntry(current, true)
-    })
-
     const entry: PoolEntry = {
       client,
       createdAtMs,
       maxLifetimeAtMs,
-      detachErrorListener,
       lastUsedAtMs: createdAtMs,
       idleTimer: undefined,
       lifetimeTimer: undefined,
       inUse: false,
       retired: false,
     }
-    entryHolder.value = entry
+    const pool = this
+    const detach = client.onError(() => {
+      if (entry.retired || entry.inUse) {
+        return
+      }
+      pool.removeIdleEntry(entry)
+      pool.retireEntry(entry, true)
+    })
+    this.entryDetachFns.set(entry, detach)
     return entry
+  }
+
+  private detachEntry(entry: PoolEntry): void {
+    const fn = this.entryDetachFns.get(entry)
+    if (fn !== undefined) {
+      this.entryDetachFns.delete(entry)
+      fn()
+    }
   }
 
   private applyRegisteredTypes(client: PgClient): void {
@@ -590,7 +594,7 @@ export class PgPool {
     entry.retired = true
     entry.inUse = false
     this.clearEntryTimers(entry)
-    entry.detachErrorListener()
+    this.detachEntry(entry)
     this.allEntries.delete(entry)
     this.trackClose(entry.client)
     this.checkDrainComplete()
