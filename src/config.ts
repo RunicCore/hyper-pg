@@ -156,7 +156,7 @@ function hexDigitValue(code: number): number {
 }
 
 interface DecoderBox {
-  value: TextDecoder | undefined
+  value: { decode(input: Uint8Array): string } | undefined
 }
 
 function percentDecode(raw: string, label: string, decoderBox: DecoderBox): string {
