@@ -427,7 +427,7 @@ export class PgPool {
       inUse: false,
       retired: false,
     }
-    const pool = this
+    const pool: PgPool = this
     const detach = client.onError(() => {
       if (entry.retired || entry.inUse) {
         return
@@ -541,7 +541,7 @@ export class PgPool {
 
   private armIdleTimers(entry: PoolEntry): void {
     this.clearEntryTimers(entry)
-    const pool = this
+    const pool: PgPool = this
 
     if (this.config.idleTimeoutMs > 0) {
       entry.idleTimer = setTimeout(() => {
@@ -628,7 +628,7 @@ export class PgPool {
   }
 
   private enqueueWaiter(opts: AcquireOptions | undefined): Promise<PooledClient> {
-    const pool = this
+    const pool: PgPool = this
     const signal = opts?.signal
     const timeoutMs =
       opts?.timeoutMs !== undefined ? opts.timeoutMs : this.config.acquireTimeoutMs
