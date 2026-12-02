@@ -183,7 +183,7 @@ export type {
 export { PgCursor, openCursor } from './features/cursor.ts'
 export type { CursorOptions } from './features/cursor.ts'
 
-export { copyIn, copyInOnSession, copyOut, copyOutOnSession } from './features/copy.ts'
+export { CopyStream, copyIn, copyInOnSession, copyOut, copyOutOnSession } from './features/copy.ts'
 export type { CopyInOptions, CopyInResult, CopyOutOptions } from './features/copy.ts'
 
 export { PgListener } from './features/listener.ts'
@@ -203,6 +203,8 @@ export type {
   PoolStats,
   PooledClient,
 } from './pool/pool.ts'
+
+export { WireWriteCursor } from './wire/encoder.ts'
 
 export type {
   BackendMessage,

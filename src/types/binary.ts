@@ -1174,8 +1174,14 @@ export function decodeUuidBinaryAt(
   return decoder.decode(scratch36)
 }
 
-export function decodeUuidBinary(bytes: Uint8Array): string {
-  return decodeUuidBinaryAt(bytes, 0, bytes.length, createUuidScratch(), new TextDecoder())
+export function decodeUuidBinary(bytes: Uint8Array, decoder?: Utf8Decoder): string {
+  return decodeUuidBinaryAt(
+    bytes,
+    0,
+    bytes.length,
+    createUuidScratch(),
+    decoder !== undefined ? decoder : new TextDecoder(),
+  )
 }
 
 export function encodeUuidBinary(value: PgParam): Uint8Array {

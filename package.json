@@ -49,6 +49,10 @@
     "#buffer": {
       "native": "@hyperts/sys/buffer",
       "default": "./src/sys/node-buffer.js"
+    },
+    "#simd": {
+      "native": "@hyperts/simd",
+      "default": "./src/sys/node-simd.js"
     }
   },
   "engines": {
@@ -65,6 +69,7 @@
   "peerDependencies": {
     "@hyperts/di": ">=0.0.0",
     "@hyperts/schema": ">=0.0.0",
+    "@hyperts/simd": ">=0.0.0",
     "@hyperts/sys": ">=0.0.0",
     "@hyperts/threads": ">=0.0.0"
   },
@@ -73,6 +78,9 @@
       "optional": true
     },
     "@hyperts/schema": {
+      "optional": true
+    },
+    "@hyperts/simd": {
       "optional": true
     },
     "@hyperts/sys": {

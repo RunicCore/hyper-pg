@@ -48,7 +48,6 @@ import {
   decodeTimestamptzBinaryAt,
   decodeTimetzBinary,
   decodeTimetzBinaryAt,
-  decodeUuidBinary,
   decodeUuidBinaryAt,
   encodeArrayBinary,
   encodeBoolBinary,
@@ -568,7 +567,8 @@ export class TypeRegistry {
     this.registerBuiltin({
       oid: OID_UUID,
       decodeText: decodeTextPass,
-      decodeBinary: decodeUuidBinary,
+      decodeBinary: (bytes: Uint8Array, decoder: Utf8Decoder) =>
+        decodeUuidBinaryAt(bytes, 0, bytes.length, this.uuidScratch, decoder),
       encodeText: encodeStringText,
       encodeBinary: encodeUuidBinary,
     })

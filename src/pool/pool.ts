@@ -331,6 +331,10 @@ export class PgPool {
     return promise
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+
   private async performClose(drainTimeoutMs: number): Promise<void> {
     this.closed = true
 

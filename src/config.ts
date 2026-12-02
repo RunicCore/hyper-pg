@@ -155,7 +155,11 @@ function hexDigitValue(code: number): number {
   return -1
 }
 
-function percentDecode(raw: string, label: string): string {
+interface DecoderBox {
+  value: TextDecoder | undefined
+}
+
+function percentDecode(raw: string, label: string, decoderBox: DecoderBox): string {
   if (raw.indexOf('%') === -1) {
     return raw
   }
@@ -200,7 +204,10 @@ function percentDecode(raw: string, label: string): string {
       i = end
     }
   }
-  return new TextDecoder().decode(new Uint8Array(bytes))
+  if (decoderBox.value === undefined) {
+    decoderBox.value = new TextDecoder()
+  }
+  return decoderBox.value.decode(new Uint8Array(bytes))
 }
 
 function parsePortString(raw: string): number {
@@ -267,7 +274,7 @@ function splitCommaRespectingBrackets(input: string): string[] {
   return parts
 }
 
-function parseAuthorityHostEntry(entry: string): PgHostEndpoint {
+function parseAuthorityHostEntry(entry: string, decoderBox: DecoderBox): PgHostEndpoint {
   if (entry.length === 0) {
     return { kind: 'tcp', host: DEFAULT_HOST, port: DEFAULT_PORT }
   }
@@ -277,7 +284,7 @@ function parseAuthorityHostEntry(entry: string): PgHostEndpoint {
     if (closeIdx === -1) {
       throw pgConnectionError(PG_ERR_INVALID_CONFIG, `Unterminated IPv6 host literal: ${entry}`)
     }
-    const host = percentDecode(entry.slice(1, closeIdx), 'host')
+    const host = percentDecode(entry.slice(1, closeIdx), 'host', decoderBox)
     if (host.length === 0) {
       throw pgConnectionError(PG_ERR_INVALID_CONFIG, 'Empty IPv6 host literal')
     }
@@ -305,7 +312,7 @@ function parseAuthorityHostEntry(entry: string): PgHostEndpoint {
       port = parsePortString(rawPort)
     }
   }
-  const decodedHost = percentDecode(rawHost, 'host')
+  const decodedHost = percentDecode(rawHost, 'host', decoderBox)
   if (decodedHost.startsWith('/')) {
     return { kind: 'unix', path: decodedHost }
   }
@@ -363,6 +370,7 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
       : ''
   const queryPart = queryIdx === -1 ? '' : rawUrl.slice(queryIdx + 1)
 
+  const decoderBox: DecoderBox = { value: undefined }
   let user: string | undefined = undefined
   let password: string | undefined = undefined
   let hostListStr = authority
@@ -374,15 +382,15 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
     const colonIdx = userInfo.indexOf(':')
     if (colonIdx === -1) {
       if (userInfo.length > 0) {
-        user = percentDecode(userInfo, 'user')
+        user = percentDecode(userInfo, 'user', decoderBox)
       }
     } else {
       const rawUser = userInfo.slice(0, colonIdx)
       const rawPass = userInfo.slice(colonIdx + 1)
       if (rawUser.length > 0) {
-        user = percentDecode(rawUser, 'user')
+        user = percentDecode(rawUser, 'user', decoderBox)
       }
-      password = percentDecode(rawPass, 'password')
+      password = percentDecode(rawPass, 'password', decoderBox)
     }
   }
 
@@ -392,13 +400,13 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
     for (let i = 0; i < rawEntries.length; i++) {
       const entry = rawEntries[i]
       if (entry !== undefined) {
-        hosts.push(parseAuthorityHostEntry(entry))
+        hosts.push(parseAuthorityHostEntry(entry, decoderBox))
       }
     }
   }
 
   let database: string | undefined =
-    pathPart.length > 0 ? percentDecode(pathPart, 'database') : undefined
+    pathPart.length > 0 ? percentDecode(pathPart, 'database', decoderBox) : undefined
 
   let sslMode: 'disable' | 'prefer' | 'require' | 'verify-ca' | 'verify-full' | undefined =
     undefined
@@ -421,8 +429,8 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
         const eqIdx = pair.indexOf('=')
         const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx)
         const rawVal = eqIdx === -1 ? '' : pair.slice(eqIdx + 1)
-        const key = percentDecode(rawKey, 'query key')
-        const val = percentDecode(rawVal, 'query value')
+        const key = percentDecode(rawKey, 'query key', decoderBox)
+        const val = percentDecode(rawVal, 'query value', decoderBox)
 
         switch (key) {
           case 'host':

@@ -1,6 +1,8 @@
-// Pure character-by-character PostgreSQL text array parser and formatter (zero regexes).
+// Pure byte/character PostgreSQL text array parser and formatter (zero regexes, #simd accelerated).
 
+import { U8x16 } from '#simd'
 import { PG_ERR_MALFORMED_VALUE, pgProtocolError } from '../errors.ts'
+import type { Utf8Decoder } from '../errors.ts'
 import { isPgParamArray, isPgTypedParam } from './values.ts'
 import type { PgParam, PgValue } from './values.ts'
 
@@ -18,14 +20,36 @@ function isAsciiNull(s: string): boolean {
   )
 }
 
-function scanSignedInt(text: string, pos: number): number {
+function isAsciiNullBytes(buf: Uint8Array, start: number, end: number): boolean {
+  if (end - start !== 4) return false
+  const c0 = buf[start] ?? 0
+  const c1 = buf[start + 1] ?? 0
+  const c2 = buf[start + 2] ?? 0
+  const c3 = buf[start + 3] ?? 0
+  return (
+    (c0 === 78 || c0 === 110) && // N/n
+    (c1 === 85 || c1 === 117) && // U/u
+    (c2 === 76 || c2 === 108) && // L/l
+    (c3 === 76 || c3 === 108) // L/l
+  )
+}
+
+function utf8CharByteLength(leadByte: number): number {
+  if (leadByte < 0x80) return 1
+  if ((leadByte & 0xe0) === 0xc0) return 2
+  if ((leadByte & 0xf0) === 0xe0) return 3
+  if ((leadByte & 0xf8) === 0xf0) return 4
+  return 1
+}
+
+function scanSignedIntBytes(buf: Uint8Array, pos: number, end: number): number {
   let i = pos
-  if (i < text.length && (text.charCodeAt(i) === 45 || text.charCodeAt(i) === 43)) {
+  if (i < end && (buf[i] === 45 || buf[i] === 43)) {
     i += 1
   }
   const digitStart = i
-  while (i < text.length) {
-    const c = text.charCodeAt(i)
+  while (i < end) {
+    const c = buf[i] ?? 0
     if (c < 48 || c > 57) break
     i += 1
   }
@@ -35,16 +59,16 @@ function scanSignedInt(text: string, pos: number): number {
   return i
 }
 
-function skipDimensionPrefix(text: string): number {
-  let pos = 0
-  if (pos >= text.length || text.charCodeAt(pos) !== 91) {
-    return 0
+function skipDimensionPrefixBytes(buf: Uint8Array, start: number, end: number): number {
+  let pos = start
+  if (pos >= end || buf[pos] !== 91) {
+    return start
   }
-  while (pos < text.length && text.charCodeAt(pos) === 91) {
+  while (pos < end && buf[pos] === 91) {
     // '['
     pos += 1
-    pos = scanSignedInt(text, pos)
-    if (pos >= text.length || text.charCodeAt(pos) !== 58) {
+    pos = scanSignedIntBytes(buf, pos, end)
+    if (pos >= end || buf[pos] !== 58) {
       // ':'
       throw pgProtocolError(
         PG_ERR_MALFORMED_VALUE,
@@ -52,8 +76,8 @@ function skipDimensionPrefix(text: string): number {
       )
     }
     pos += 1
-    pos = scanSignedInt(text, pos)
-    if (pos >= text.length || text.charCodeAt(pos) !== 93) {
+    pos = scanSignedIntBytes(buf, pos, end)
+    if (pos >= end || buf[pos] !== 93) {
       // ']'
       throw pgProtocolError(
         PG_ERR_MALFORMED_VALUE,
@@ -62,7 +86,7 @@ function skipDimensionPrefix(text: string): number {
     }
     pos += 1
   }
-  if (pos >= text.length || text.charCodeAt(pos) !== 61) {
+  if (pos >= end || buf[pos] !== 61) {
     // '='
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
@@ -72,32 +96,39 @@ function skipDimensionPrefix(text: string): number {
   return pos + 1
 }
 
-export function parseTextArray(
-  text: string,
+function findByteBounded(buf: Uint8Array, byte: number, pos: number, end: number): number {
+  const idx = U8x16.findByte(buf, byte, pos)
+  return idx !== -1 && idx < end ? idx : -1
+}
+
+export function parseTextArrayBytes(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  decoder: Utf8Decoder,
   parseElement: (raw: string) => PgValue,
   delimiter = ',',
 ): readonly PgValue[] {
-  if (delimiter.length !== 1) {
-    throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Array delimiter must be a single character')
+  if (delimiter.length !== 1 || delimiter.charCodeAt(0) > 127) {
+    throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Array delimiter must be a single ASCII character')
   }
-  const delimCode = delimiter.charCodeAt(0)
-  const len = text.length
-  let pos = skipDimensionPrefix(text)
+  const delimByte = delimiter.charCodeAt(0)
+  let pos = skipDimensionPrefixBytes(bytes, start, end)
 
-  if (pos >= len || text.charCodeAt(pos) !== 123) {
+  if (pos >= end || bytes[pos] !== 123) {
     // '{'
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'PostgreSQL array literal must start with "{"')
   }
 
   function parseGroup(): readonly PgValue[] {
-    if (pos >= len || text.charCodeAt(pos) !== 123) {
+    if (pos >= end || bytes[pos] !== 123) {
       throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected "{" in PostgreSQL array literal')
     }
     pos += 1 // consume '{'
-    if (pos >= len) {
+    if (pos >= end) {
       throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Unterminated PostgreSQL array literal')
     }
-    if (text.charCodeAt(pos) === 125) {
+    if (bytes[pos] === 125) {
       // '}'
       pos += 1
       return []
@@ -105,83 +136,110 @@ export function parseTextArray(
 
     const result: PgValue[] = []
     while (true) {
-      if (pos >= len) {
+      if (pos >= end) {
         throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Unterminated PostgreSQL array literal')
       }
-      const ch = text.charCodeAt(pos)
+      const ch = bytes[pos]
       if (ch === 123) {
         // Nested '{'
         result.push(parseGroup())
       } else if (ch === 34) {
         // Quoted element '"'
         pos += 1
-        let buf = ''
-        let closed = false
-        while (pos < len) {
-          const c = text.charCodeAt(pos)
-          if (c === 92) {
-            // '\'
-            pos += 1
-            if (pos >= len) {
-              throw pgProtocolError(
-                PG_ERR_MALFORMED_VALUE,
-                'Unterminated escape in quoted PostgreSQL array element',
-              )
-            }
-            buf += text.charAt(pos)
-            pos += 1
-          } else if (c === 34) {
-            // closing '"'
-            pos += 1
-            closed = true
-            break
-          } else {
-            buf += text.charAt(pos)
-            pos += 1
-          }
-        }
-        if (!closed) {
-          throw pgProtocolError(
-            PG_ERR_MALFORMED_VALUE,
-            'Unterminated double-quoted PostgreSQL array element',
-          )
-        }
-        result.push(parseElement(buf))
-      } else {
-        // Unquoted element
-        const start = pos
-        while (pos < len) {
-          const c = text.charCodeAt(pos)
-          if (c === delimCode || c === 125) {
-            break
-          }
-          if (c === 123 || c === 34) {
+        let segStart = pos
+        let nextQuote = findByteBounded(bytes, 34, pos, end)
+        let nextEscape = findByteBounded(bytes, 92, pos, end)
+
+        if (nextEscape === -1 || (nextQuote !== -1 && nextQuote < nextEscape)) {
+          // Fast path: zero escapes in quoted string
+          if (nextQuote === -1) {
             throw pgProtocolError(
               PG_ERR_MALFORMED_VALUE,
-              'Unexpected brace or quote inside unquoted PostgreSQL array element',
+              'Unterminated double-quoted PostgreSQL array element',
             )
           }
-          pos += 1
+          const raw = decoder.decode(bytes.subarray(segStart, nextQuote))
+          pos = nextQuote + 1
+          result.push(parseElement(raw))
+        } else {
+          let buf = ''
+          let closed = false
+          while (pos < end) {
+            if (nextEscape !== -1 && (nextQuote === -1 || nextEscape < nextQuote)) {
+              if (nextEscape > segStart) {
+                buf += decoder.decode(bytes.subarray(segStart, nextEscape))
+              }
+              const escTarget = nextEscape + 1
+              if (escTarget >= end) {
+                throw pgProtocolError(
+                  PG_ERR_MALFORMED_VALUE,
+                  'Unterminated escape in quoted PostgreSQL array element',
+                )
+              }
+              const charLen = utf8CharByteLength(bytes[escTarget] ?? 0)
+              const escEnd = escTarget + charLen <= end ? escTarget + charLen : end
+              buf += decoder.decode(bytes.subarray(escTarget, escEnd))
+              pos = escEnd
+              segStart = pos
+              if (nextQuote !== -1 && nextQuote < pos) {
+                nextQuote = findByteBounded(bytes, 34, pos, end)
+              }
+              nextEscape = findByteBounded(bytes, 92, pos, end)
+            } else if (nextQuote !== -1) {
+              if (nextQuote > segStart) {
+                buf += decoder.decode(bytes.subarray(segStart, nextQuote))
+              }
+              pos = nextQuote + 1
+              closed = true
+              break
+            } else {
+              break
+            }
+          }
+          if (!closed) {
+            throw pgProtocolError(
+              PG_ERR_MALFORMED_VALUE,
+              'Unterminated double-quoted PostgreSQL array element',
+            )
+          }
+          result.push(parseElement(buf))
         }
-        if (pos === start) {
+      } else {
+        // Unquoted element: scan for delimiter or '}' via #simd U8x16.findByte
+        const elemStart = pos
+        const delimPos = findByteBounded(bytes, delimByte, pos, end)
+        const closePos = findByteBounded(bytes, 125, pos, end)
+        let stop = end
+        if (delimPos !== -1 && delimPos < stop) stop = delimPos
+        if (closePos !== -1 && closePos < stop) stop = closePos
+
+        const badBrace = findByteBounded(bytes, 123, pos, stop)
+        const badQuote = findByteBounded(bytes, 34, pos, stop)
+        if (badBrace !== -1 || badQuote !== -1) {
+          throw pgProtocolError(
+            PG_ERR_MALFORMED_VALUE,
+            'Unexpected brace or quote inside unquoted PostgreSQL array element',
+          )
+        }
+        if (stop === elemStart) {
           throw pgProtocolError(
             PG_ERR_MALFORMED_VALUE,
             'Unexpected empty unquoted element in PostgreSQL array literal',
           )
         }
-        const raw = text.slice(start, pos)
-        if (isAsciiNull(raw)) {
+        pos = stop
+        if (isAsciiNullBytes(bytes, elemStart, stop)) {
           result.push(null)
         } else {
-          result.push(parseElement(raw))
+          result.push(parseElement(decoder.decode(bytes.subarray(elemStart, stop))))
         }
       }
 
-      if (pos >= len) {
+      if (pos >= end) {
         throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Unterminated PostgreSQL array literal')
       }
-      const sep = text.charCodeAt(pos)
-      if (sep === delimCode) {
+      const sep = bytes[pos]
+      if (sep === delimByte) {
         pos += 1
         continue
       }
@@ -192,7 +250,7 @@ export function parseTextArray(
       }
       throw pgProtocolError(
         PG_ERR_MALFORMED_VALUE,
-        `Unexpected character "${text.charAt(pos)}" in PostgreSQL array literal`,
+        `Unexpected character "${String.fromCharCode(sep ?? 0)}" in PostgreSQL array literal`,
       )
     }
 
@@ -200,13 +258,22 @@ export function parseTextArray(
   }
 
   const parsed = parseGroup()
-  if (pos !== len) {
+  if (pos !== end) {
     throw pgProtocolError(
       PG_ERR_MALFORMED_VALUE,
       'Unexpected trailing characters after PostgreSQL array literal',
     )
   }
   return parsed
+}
+
+export function parseTextArray(
+  text: string,
+  parseElement: (raw: string) => PgValue,
+  delimiter = ',',
+): readonly PgValue[] {
+  const bytes = new TextEncoder().encode(text)
+  return parseTextArrayBytes(bytes, 0, bytes.length, new TextDecoder(), parseElement, delimiter)
 }
 
 function needsArrayQuoting(raw: string, delimCode: number): boolean {
