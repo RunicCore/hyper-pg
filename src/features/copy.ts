@@ -353,7 +353,7 @@ interface CopyOutConsumerWaiter {
   readonly reject: (err: Error) => void
 }
 
-export class CopyStream implements AsyncIterableIterator<Uint8Array> {
+export class CopyStream {
   private readonly client: PgClient | undefined
   private readonly borrowedSession: PgExclusiveSession | undefined
   private readonly sql: string
@@ -406,7 +406,7 @@ export class CopyStream implements AsyncIterableIterator<Uint8Array> {
     return this.closed
   }
 
-  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array> {
+  [Symbol.asyncIterator](): CopyStream {
     return this
   }
 

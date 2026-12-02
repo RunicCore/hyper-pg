@@ -97,7 +97,8 @@ function skipDimensionPrefixBytes(buf: Uint8Array, start: number, end: number): 
 }
 
 function findByteBounded(buf: Uint8Array, byte: number, pos: number, end: number): number {
-  const idx = U8x16.findByte(buf, byte, pos)
+  if (pos >= end) return -1
+  const idx = U8x16.findByte(buf, pos, byte)
   return idx !== -1 && idx < end ? idx : -1
 }
 
