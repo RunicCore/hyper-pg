@@ -80,12 +80,14 @@ interface PoolWaiter {
 
 class PooledClientHandle implements PooledClient {
   readonly client: PgClient
-  private readonly onRelease: (destroy: boolean) => void
+  private readonly pool: PgPool
+  private readonly entry: PoolEntry
   private released = false
 
-  constructor(client: PgClient, onRelease: (destroy: boolean) => void) {
-    this.client = client
-    this.onRelease = onRelease
+  constructor(pool: PgPool, entry: PoolEntry) {
+    this.pool = pool
+    this.entry = entry
+    this.client = entry.client
   }
 
   release(destroy?: boolean): void {
@@ -93,7 +95,7 @@ class PooledClientHandle implements PooledClient {
       return
     }
     this.released = true
-    this.onRelease(destroy === true)
+    this.pool.releaseEntry(this.entry, destroy === true)
   }
 }
 
@@ -448,13 +450,11 @@ export class PgPool {
   }
 
   private wrapEntry(entry: PoolEntry): PooledClient {
-    const pool = this
-    return new PooledClientHandle(entry.client, (destroy: boolean) => {
-      pool.onReleaseEntry(entry, destroy)
-    })
+    return new PooledClientHandle(this, entry)
   }
 
-  private onReleaseEntry(entry: PoolEntry, destroy: boolean): void {
+  /** @internal */
+  releaseEntry(entry: PoolEntry, destroy: boolean): void {
     if (entry.retired) {
       return
     }
