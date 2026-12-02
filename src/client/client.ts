@@ -2021,7 +2021,7 @@ export class PgClient {
             let resultFormats = computeResultFormats(fields, this.registry)
             let columnCodecs = this.registry.resolveColumnCodecs(fields)
             let registryVersion = this.registry.version
-            const owner = this
+            const owner: PgClient = this
             let closedStmt = false
 
             const handle: PreparedStatement = {
