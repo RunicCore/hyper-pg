@@ -12,6 +12,7 @@ import {
   PG_ERR_QUERY_CANCELED,
   pgConnectionError,
   pgTimeoutError,
+  unknownToError,
 } from '../errors.ts'
 
 export type HostConnector = (
@@ -142,7 +143,7 @@ async function tryHostsPass(
       if (signal !== undefined && signal.aborted) {
         throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
       }
-      lastErr.value = err instanceof Error ? err : new Error(String(err))
+      lastErr.value = unknownToError(err)
     }
   }
   return undefined

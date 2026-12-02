@@ -148,6 +148,15 @@ export class PgSchemaError extends PgError {
   }
 }
 
+export function unknownToError(err: unknown): Error {
+  if (err instanceof Error) return err
+  if (typeof err === 'string') return new Error(err)
+  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
+    return new Error(`${err}`)
+  }
+  return new Error('Unknown error')
+}
+
 export function pgConnectionError(
   code: number,
   message: string,

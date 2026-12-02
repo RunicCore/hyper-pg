@@ -21,6 +21,7 @@ import {
   PgError,
   pgConnectionError,
   pgProtocolError,
+  unknownToError,
 } from '../errors.ts'
 import { quoteIdentifier } from '../ident.ts'
 import { connectWithHa } from '../pool/ha.ts'
@@ -77,7 +78,7 @@ function toPgConnectionError(err: unknown, fallbackMessage: string): PgError {
   if (err instanceof PgError) {
     return err
   }
-  const cause = err instanceof Error ? err : new Error(String(err))
+  const cause = unknownToError(err)
   return pgConnectionError(
     PG_ERR_CONNECTION_DROPPED,
     `${fallbackMessage}: ${cause.message}`,

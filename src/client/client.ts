@@ -31,6 +31,7 @@ import {
   pgDatabaseError,
   pgProtocolError,
   pgTimeoutError,
+  unknownToError,
 } from '../errors.ts'
 import { OID_TEXT_ARRAY } from '../types/oids.ts'
 import { TypeRegistry, type TypeCodec } from '../types/registry.ts'
@@ -155,7 +156,7 @@ function toPgError(err: unknown, fallbackCode: number, fallbackPrefix: string): 
   if (err instanceof PgError) {
     return err
   }
-  const cause = err instanceof Error ? err : new Error(String(err))
+  const cause = unknownToError(err)
   return pgConnectionError(fallbackCode, `${fallbackPrefix}: ${cause.message}`, undefined, {
     cause,
   })
@@ -2286,7 +2287,7 @@ export class PgClient {
         sock.cork()
         sock.write(buf, undefined, done)
       } catch (err) {
-        done(err instanceof Error ? err : new Error(String(err)))
+        done(unknownToError(err))
       } finally {
         sock.uncork()
       }

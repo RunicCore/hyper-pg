@@ -22,6 +22,7 @@ import {
   PG_ERR_QUERY_CANCELED,
   pgConnectionError,
   pgTimeoutError,
+  unknownToError,
 } from '../errors.ts'
 import {
   runTransaction,
@@ -742,7 +743,7 @@ export class PgPool {
       }
       const waiter = this.shiftLiveWaiter()
       if (waiter !== undefined) {
-        waiter.reject(err instanceof Error ? err : new Error(String(err)))
+        waiter.reject(unknownToError(err))
       }
       if (this.waiters.length > 0) {
         this.pumpWaiters()
