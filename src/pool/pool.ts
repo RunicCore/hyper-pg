@@ -610,13 +610,22 @@ export class PgPool {
 
   private trackClose(client: PgClient): void {
     const holder: { promise: Promise<void> | undefined } = { promise: undefined }
-    const p = safeCloseClient(client).finally(() => {
+    const p = this.runTrackedClose(client, holder)
+    holder.promise = p
+    this.closingPromises.add(p)
+  }
+
+  private async runTrackedClose(
+    client: PgClient,
+    holder: { promise: Promise<void> | undefined },
+  ): Promise<void> {
+    try {
+      await safeCloseClient(client)
+    } finally {
       if (holder.promise !== undefined) {
         this.closingPromises.delete(holder.promise)
       }
-    })
-    holder.promise = p
-    this.closingPromises.add(p)
+    }
   }
 
   private isEntryHealthy(entry: PoolEntry): boolean {
