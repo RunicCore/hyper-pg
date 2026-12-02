@@ -57,7 +57,9 @@ function formatEndpoint(endpoint: PgHostEndpoint): string {
 
 function toError(err: unknown): Error {
   if (err instanceof Error) return err
-  return new Error(String(err))
+  if (typeof err === 'string') return new Error(err)
+  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') return new Error(`${err}`)
+  return new Error('Unknown TLS error')
 }
 
 function wrapConnectError(err: unknown, code: number, label: string, endpoint: string): PgError {
@@ -426,7 +428,7 @@ function awaitSecureConnect(
         fail(
           pgConnectionError(
             PG_ERR_TLS_FAILED,
-            `Direct TLS ALPN mismatch for ${epLabel}: expected 'postgresql', got '${String(tlsSocket.alpnProtocol)}'`,
+            `Direct TLS ALPN mismatch for ${epLabel}: expected 'postgresql', got '${typeof tlsSocket.alpnProtocol === 'string' ? tlsSocket.alpnProtocol : 'none'}'`,
             epLabel,
           ),
         )

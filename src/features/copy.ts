@@ -11,6 +11,7 @@ import {
   pgDatabaseError,
   pgProtocolError,
   pgTimeoutError,
+  unknownToError,
 } from '../errors.ts'
 import {
   encodeBind,
@@ -113,7 +114,7 @@ async function readCopyInCompletion(
     }
   } catch (err) {
     if (state.error === undefined) {
-      state.error = err instanceof Error ? err : new Error(String(err))
+      state.error = unknownToError(err)
       if (state.onError !== undefined) {
         state.onError()
       }
@@ -576,7 +577,7 @@ export class CopyStream {
       }
     } catch (err) {
       if (this.streamError === undefined) {
-        this.streamError = err instanceof Error ? err : new Error(String(err))
+        this.streamError = unknownToError(err)
       }
       this.readyReceived = true
       this.notifyReadyWaiters()
