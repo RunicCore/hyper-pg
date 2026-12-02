@@ -268,6 +268,10 @@ export class PgListener {
     }
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+
   /** @internal */
   _registerIterator(): void {
     this.activeIterators += 1

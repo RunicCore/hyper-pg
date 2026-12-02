@@ -28,6 +28,7 @@ import {
   type CopyInOptions,
   type CopyInResult,
   type CopyOutOptions,
+  type CopyStream,
 } from './copy.ts'
 import { openCursor, type CursorOptions, type PgCursor } from './cursor.ts'
 
@@ -126,10 +127,12 @@ function sleepWithAbort(ms: number, signal: AbortSignal | undefined): Promise<vo
 
 export class PgTransaction {
   private readonly session: PgExclusiveSession
+  private readonly onFinish: (() => void) | undefined
   private active = true
 
-  constructor(session: PgExclusiveSession) {
+  constructor(session: PgExclusiveSession, onFinish?: () => void) {
     this.session = session
+    this.onFinish = onFinish
   }
 
   get isActive(): boolean {
@@ -142,6 +145,44 @@ export class PgTransaction {
 
   invalidate(): void {
     this.active = false
+  }
+
+  async commit(): Promise<void> {
+    this.assertActive()
+    this.active = false
+    try {
+      const commitRes = await this.session.query('COMMIT')
+      if (commitRes.command !== 'COMMIT') {
+        throw pgProtocolError(
+          PG_ERR_UNEXPECTED_STATE,
+          `Transaction was rolled back by server on COMMIT (command='${commitRes.command}')`,
+        )
+      }
+    } finally {
+      if (this.onFinish !== undefined) {
+        this.onFinish()
+      }
+    }
+  }
+
+  async rollback(): Promise<void> {
+    if (!this.active) {
+      return
+    }
+    this.active = false
+    try {
+      await this.session.query('ROLLBACK')
+    } finally {
+      if (this.onFinish !== undefined) {
+        this.onFinish()
+      }
+    }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (this.active) {
+      await this.rollback()
+    }
   }
 
   async query(
@@ -184,7 +225,7 @@ export class PgTransaction {
     return await copyInOnSession(this.session, sql, chunks, opts)
   }
 
-  copyOut(sql: string, opts?: CopyOutOptions): AsyncIterable<Uint8Array> {
+  copyOut(sql: string, opts?: CopyOutOptions): CopyStream {
     this.assertActive()
     return copyOutOnSession(this.session, sql, opts)
   }

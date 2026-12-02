@@ -353,7 +353,7 @@ interface CopyOutConsumerWaiter {
   readonly reject: (err: Error) => void
 }
 
-class CopyOutReader {
+export class CopyStream implements AsyncIterableIterator<Uint8Array> {
   private readonly client: PgClient | undefined
   private readonly borrowedSession: PgExclusiveSession | undefined
   private readonly sql: string
@@ -400,6 +400,22 @@ class CopyOutReader {
     this.signal = opts?.signal
     this.maxBufferChunks = maxChunks
     this.lowWatermark = maxChunks > 1 ? Math.floor(maxChunks / 2) : 1
+  }
+
+  get isClosed(): boolean {
+    return this.closed
+  }
+
+  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array> {
+    return this
+  }
+
+  async close(): Promise<void> {
+    await this.return()
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
   }
 
   async next(): Promise<IteratorResult<Uint8Array>> {
@@ -754,32 +770,18 @@ class CopyOutReader {
   }
 }
 
-async function* iterateCopyOut(reader: CopyOutReader): AsyncIterableIterator<Uint8Array> {
-  try {
-    while (true) {
-      const step = await reader.next()
-      if (step.done) {
-        return
-      }
-      yield step.value
-    }
-  } finally {
-    await reader.return()
-  }
-}
-
 export function copyOutOnSession(
   session: PgExclusiveSession,
   sql: string,
   opts?: CopyOutOptions,
-): AsyncIterable<Uint8Array> {
-  return iterateCopyOut(new CopyOutReader(undefined, session, sql, opts))
+): CopyStream {
+  return new CopyStream(undefined, session, sql, opts)
 }
 
 export function copyOut(
   client: PgClient,
   sql: string,
   opts?: CopyOutOptions,
-): AsyncIterable<Uint8Array> {
-  return iterateCopyOut(new CopyOutReader(client, undefined, sql, opts))
+): CopyStream {
+  return new CopyStream(client, undefined, sql, opts)
 }

@@ -101,14 +101,15 @@ await client.registerTypes(['order_status'])
 await client.close()
 ```
 
-### `PgClient` Properties & Events
+### `PgClient` Properties, Events & Wire Encoding
 
 - `client.txStatus`: `'I' | 'T' | 'E'` (idle, in transaction, failed transaction)
 - `client.backendPid` / `client.backendSecretKey`: server cancellation credentials
 - `client.isConnected` / `client.isClosed`
 - `client.parameterStatuses` / `client.getParameterStatus(name)`
 - `client.onNotice(listener)`, `client.onNotification(listener)`, `client.onError(listener)` (each returns an unsubscribe function)
-- `client.sendCancelRequest()`, `client.clearPreparedCache()`, `client.destroy(err?)`
+- `client.sendCancelRequest()`, `client.clearPreparedCache()`, `client.destroy(err?)`, `client[Symbol.asyncDispose]()` (idempotent `await using` support)
+- Internal hot-path writes use a reusable `WireWriteCursor` (`TextEncoder.encodeInto` into a growing scratch `Uint8Array`), and wire C-string / PG text-array scans use `#simd` (`U8x16.findByte` via `@hyperts/simd` on HyperTS native and scalar fallback on Node 24).
 
 ## 3. `PgPool` & Multi-Host HA
 
@@ -157,10 +158,12 @@ await pool.close(5_000) // drainTimeoutMs (default 5000)
 
 Exported from `hyper-pg`: `PgTransaction`, `runTransaction`, `runTransactionWithRetry`, `buildBeginSql`, `isRetryableTxError`.
 
+`PgTransaction` implements `commit()`, `rollback()`, and idempotent `[Symbol.asyncDispose]()` (rolling back automatically if still active on scope exit, or resolving cleanly if already committed/rolled back).
+
 ```ts
 import { PgClient, runTransaction, runTransactionWithRetry } from 'hyper-pg'
 
-const client = await PgClient.connect({ url: 'postgres://postgres@127.0.0.1:5432/app' })
+await using client = await PgClient.connect({ url: 'postgres://postgres@127.0.0.1:5432/app' })
 
 await runTransaction(
   client,
@@ -179,39 +182,35 @@ await runTransaction(
 // Any leaked `tx` handle throws PgConnectionError (1005) after settlement.
 ```
 
-`pool.transaction(fn, opts)` and `pool.transactionWithRetry(fn, opts)` wrap acquiring a pooled connection, running `runTransaction` / `runTransactionWithRetry` (retrying SQLSTATE `40001` and `40P01` with jittered exponential backoff), and releasing the connection.
+`pool.transaction(fn, opts)` and `pool.transactionWithRetry(fn, opts)` wrap acquiring a pooled connection, running `runTransaction` / `runTransactionWithRetry` (retrying SQLSTATE `40001` and `40P01` with jittered exponential backoff), and releasing the connection. `PgPool` also implements `[Symbol.asyncDispose]()` (`await using pool = new PgPool(...)`).
 
 ## 5. Streaming Cursors (`PgCursor`)
 
-Exported from `hyper-pg`: `PgCursor`, `openCursor`.
+Exported from `hyper-pg`: `PgCursor`, `openCursor`. `PgCursor` implements idempotent `[Symbol.asyncDispose]()` (`close()`).
 
 ```ts
 await pool.transaction(async (tx) => {
-  const cursor = await tx.cursor('SELECT id, data FROM huge_table ORDER BY id', [], {
+  await using cursor = await tx.cursor('SELECT id, data FROM huge_table ORDER BY id', [], {
     batchSize: 1_000,
     rowMode: 'both',
   })
-  try {
-    for await (const rows of cursor) {
-      for (const row of rows) {
-        console.log(row.get('id'))
-      }
-      if (rows.length < 1_000) break
+  for await (const rows of cursor) {
+    for (const row of rows) {
+      console.log(row.get('id'))
     }
-  } finally {
-    await cursor.close()
+    if (rows.length < 1_000) break
   }
 })
 ```
 
-## 6. COPY Streams (`copyIn`, `copyOut`)
+## 6. COPY Streams (`CopyStream`, `copyIn`, `copyOut`)
 
-Exported from `hyper-pg`: `copyIn`, `copyInOnSession`, `copyOut`, `copyOutOnSession`.
+Exported from `hyper-pg`: `CopyStream`, `copyIn`, `copyInOnSession`, `copyOut`, `copyOutOnSession`. `copyOut()` / `copyOutOnSession()` return a `CopyStream` implementing `AsyncIterableIterator<Uint8Array>`, `close()`, and idempotent `[Symbol.asyncDispose]()`.
 
 ```ts
 import { PgClient, copyIn, copyOut } from 'hyper-pg'
 
-const client = await PgClient.connect({ url: 'postgres://postgres@127.0.0.1:5432/app' })
+await using client = await PgClient.connect({ url: 'postgres://postgres@127.0.0.1:5432/app' })
 
 async function* generateCsv(): AsyncIterable<Uint8Array> {
   const enc = new TextEncoder()
@@ -226,10 +225,11 @@ const stats = await copyIn(client, 'COPY items(id, name) FROM STDIN WITH (FORMAT
 console.log(stats.command, stats.rowCount)
 
 const ac = new AbortController()
-for await (const chunk of copyOut(client, 'COPY items TO STDOUT WITH (FORMAT csv)', {
+await using stream = copyOut(client, 'COPY items TO STDOUT WITH (FORMAT csv)', {
   maxBufferChunks: 32,
   signal: ac.signal,
-})) {
+})
+for await (const chunk of stream) {
   console.log(chunk.byteLength)
 }
 ```
@@ -238,12 +238,12 @@ for await (const chunk of copyOut(client, 'COPY items TO STDOUT WITH (FORMAT csv
 
 ## 7. Dedicated LISTEN / NOTIFY (`PgListener`)
 
-Exported from `hyper-pg`: `PgListener`.
+Exported from `hyper-pg`: `PgListener`. `PgListener` implements idempotent `[Symbol.asyncDispose]()` (`close()`).
 
 ```ts
 import { PgListener } from 'hyper-pg'
 
-const listener = new PgListener({
+await using listener = new PgListener({
   url: 'postgres://postgres@127.0.0.1:5432/app',
   maxBuffer: 1_024,
   onOverflow: 'drop-oldest', // or 'error'
@@ -261,7 +261,6 @@ await listener.listen('orders')
 await listener.notify('orders', '{"id":1}')
 await listener.unlisten('orders')
 off()
-await listener.close()
 ```
 
 Note: `PgListener` rejects `pgbouncerMode: true` at construction with `PgConnectionError (1006)`. Channel names are validated for non-empty UTF-8 `<= 63` bytes and zero NUL bytes before identifier quoting.

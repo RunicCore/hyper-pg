@@ -331,6 +331,10 @@ export class PgCursor {
     await this.closePortalAndSync()
   }
 
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
+  }
+
   [Symbol.asyncIterator](): AsyncIterableIterator<readonly PgRow[]> {
     return iterateCursor(this)
   }

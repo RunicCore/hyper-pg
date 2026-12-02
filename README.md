@@ -4,7 +4,8 @@ Full-featured PostgreSQL wire protocol v3.0 client written in strict TypeScript 
 
 ## Features
 
-- **Wire v3.0 codec & streaming framing:** O(n) length-prefixed decoder with idle buffer shrinking, C-string NUL validation, and `cork()`/`uncork()` owned write batching.
+- **Wire v3.0 codec & streaming framing:** O(n) length-prefixed decoder with idle buffer shrinking, `#simd` (`U8x16.findByte`) C-string & PG array lexing, reusable zero-alloc `WireWriteCursor` (`TextEncoder.encodeInto`), and `cork()`/`uncork()` write batching.
+- **Universal `await using` disposal:** Idempotent `[Symbol.asyncDispose]()` on `PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `CopyStream`, `PgListener`, and `PgRealmHandle`.
 - **TLS & authentication:** All 5 `sslmode` levels (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), STARTTLS (`postgres`) and PostgreSQL 17 direct ALPN (`direct`), `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with ASN.1 DER X.509 channel binding and SASLprep, `MD5`, and opt-in cleartext.
 - **Binary + text type codecs:** Instance-owned `TypeRegistry` with full binary and text codecs (`int8` as `bigint`, exact `numeric` with `±Infinity`/`NaN`, `timestamptz` with `±infinity` and opt-in `micros` mode, `bytea`, `uuid`, `inet`/`cidr`, `interval`, `json`/`jsonb`, and multi-dimensional arrays).
 - **Extended query engine:** FIFO command serialization, safe 1-RTT text cache-miss / binary cache-hit LRU prepared statement cache, explicit `prepare()`, `simple()` multi-statement DDL, concurrent-read `pipeline()`, and cached-plan invalidation retry.
@@ -46,26 +47,23 @@ For local monorepo development with HyperTS native builds and optional subpaths:
 
 ## Quick Start
 
-### Single Client (`PgClient`)
+### Single Client (`PgClient`) & `await using` Disposal
 
 ```ts
 import { PgClient, pgInt4, pgText } from 'hyper-pg'
 
-const client = await PgClient.connect({
+await using client = await PgClient.connect({
   url: 'postgres://app:secret@127.0.0.1:5432/mydb?sslmode=prefer',
 })
 
-try {
-  const res = await client.query(
-    'SELECT id, name FROM users WHERE id = $1 AND role = $2',
-    [pgInt4(42), pgText('admin')],
-  )
-  for (const row of res.rows) {
-    console.log(row.get('id'), row.get('name'))
-  }
-} finally {
-  await client.close()
+const res = await client.query(
+  'SELECT id, name FROM users WHERE id = $1 AND role = $2',
+  [pgInt4(42), pgText('admin')],
+)
+for (const row of res.rows) {
+  console.log(row.get('id'), row.get('name'))
 }
+// Automatically calls client.close() on scope exit (idempotent)
 ```
 
 ### Connection Pool (`PgPool`), Transactions, Savepoints & Retries
@@ -119,7 +117,7 @@ for (const item of results) {
 
 ```ts
 await pool.transaction(async (tx) => {
-  const cursor = await tx.cursor(
+  await using cursor = await tx.cursor(
     'SELECT id, payload FROM events WHERE created_at >= $1',
     [new Date('2026-01-01T00:00:00Z')],
     { batchSize: 500 },
@@ -135,21 +133,18 @@ await pool.transaction(async (tx) => {
 ```ts
 import { PgClient, copyIn, copyOut } from 'hyper-pg'
 
-const client = await PgClient.connect({ url: 'postgres://app:secret@127.0.0.1:5432/mydb' })
-try {
-  const encoder = new TextEncoder()
-  const copyRes = await copyIn(
-    client,
-    'COPY metrics(ts, value) FROM STDIN WITH (FORMAT csv)',
-    [encoder.encode('2026-01-01T00:00:00Z,42\n'), encoder.encode('2026-01-01T00:01:00Z,43\n')],
-  )
-  console.log('copied rows:', copyRes.rowCount)
+await using client = await PgClient.connect({ url: 'postgres://app:secret@127.0.0.1:5432/mydb' })
+const encoder = new TextEncoder()
+const copyRes = await copyIn(
+  client,
+  'COPY metrics(ts, value) FROM STDIN WITH (FORMAT csv)',
+  [encoder.encode('2026-01-01T00:00:00Z,42\n'), encoder.encode('2026-01-01T00:01:00Z,43\n')],
+)
+console.log('copied rows:', copyRes.rowCount)
 
-  for await (const chunk of copyOut(client, 'COPY metrics TO STDOUT WITH (FORMAT csv)')) {
-    console.log('chunk bytes:', chunk.length)
-  }
-} finally {
-  await client.close()
+await using stream = copyOut(client, 'COPY metrics TO STDOUT WITH (FORMAT csv)')
+for await (const chunk of stream) {
+  console.log('chunk bytes:', chunk.length)
 }
 ```
 
@@ -158,7 +153,7 @@ try {
 ```ts
 import { PgListener } from 'hyper-pg'
 
-const listener = new PgListener({
+await using listener = new PgListener({
   url: 'postgres://app:secret@127.0.0.1:5432/mydb',
   reconnect: true,
 })
@@ -174,7 +169,6 @@ for await (const ev of listener.events()) {
     console.log('re-subscribed:', ev.channels)
   }
 }
-await listener.close()
 ```
 
 ### Multi-Host HA & PgBouncer

@@ -36,22 +36,7 @@ import { OID_TEXT_ARRAY } from '../types/oids.ts'
 import { TypeRegistry, type TypeCodec } from '../types/registry.ts'
 import { pgArray, type PgParam, type PgValue } from '../types/values.ts'
 import { WireDecoder } from '../wire/decoder.ts'
-import {
-  concatChunks,
-  encodeBind,
-  encodeClose,
-  encodeDescribe,
-  encodeExecute,
-  encodeFlush,
-  encodeParse,
-  encodePasswordMessage,
-  encodeSASLInitialResponse,
-  encodeSASLResponse,
-  encodeSimpleQuery,
-  encodeStartupMessage,
-  encodeSync,
-  encodeTerminate,
-} from '../wire/encoder.ts'
+import { WireWriteCursor, concatChunks } from '../wire/encoder.ts'
 import type {
   BackendMessage,
   PgFieldDescription,
@@ -305,6 +290,7 @@ export class PgClient {
   readonly registry: TypeRegistry
 
   private readonly decoder: WireDecoder
+  private readonly writeCursor = new WireWriteCursor()
   private readonly preparedCache: PreparedStatementCache
   private readonly _parameterStatuses = new Map<string, string>()
   private readonly noticeListeners = new Set<NoticeListener>()
@@ -519,7 +505,9 @@ export class PgClient {
         startupParams.push(['options', this.config.options])
       }
 
-      await this.writeBuffer(sock, encodeStartupMessage(startupParams))
+      this.writeCursor.reset()
+      this.writeCursor.writeStartupMessage(startupParams)
+      await this.flushWriteCursor(sock)
 
       let scramSession: ScramClientSession | undefined = undefined
 
@@ -564,7 +552,9 @@ export class PgClient {
                 'Server requested cleartext password but no password was configured',
               )
             }
-            await this.writeBuffer(sock, encodePasswordMessage(this.config.password))
+            this.writeCursor.reset()
+            this.writeCursor.writePasswordMessage(this.config.password)
+            await this.flushWriteCursor(sock)
             break
           }
           case 'AuthenticationMD5Password': {
@@ -585,7 +575,9 @@ export class PgClient {
               this.config.password,
               msg.salt,
             )
-            await this.writeBuffer(sock, encodePasswordMessage(md5Resp))
+            this.writeCursor.reset()
+            this.writeCursor.writePasswordMessage(md5Resp)
+            await this.flushWriteCursor(sock)
             break
           }
           case 'AuthenticationSASL': {
@@ -604,10 +596,9 @@ export class PgClient {
               channelBinding: this.config.channelBinding,
             })
             const clientFirst = scramSession.clientFirstMessage()
-            await this.writeBuffer(
-              sock,
-              encodeSASLInitialResponse(scramSession.mechanism, clientFirst),
-            )
+            this.writeCursor.reset()
+            this.writeCursor.writeSASLInitialResponse(scramSession.mechanism, clientFirst)
+            await this.flushWriteCursor(sock)
             break
           }
           case 'AuthenticationSASLContinue': {
@@ -618,7 +609,9 @@ export class PgClient {
               )
             }
             const clientFinal = scramSession.processServerFirst(msg.data)
-            await this.writeBuffer(sock, encodeSASLResponse(clientFinal))
+            this.writeCursor.reset()
+            this.writeCursor.writeSASLResponse(clientFinal)
+            await this.flushWriteCursor(sock)
             break
           }
           case 'AuthenticationSASLFinal': {
@@ -897,8 +890,12 @@ export class PgClient {
         sock.once('error', onDone)
 
         try {
+          this.writeCursor.reset()
+          this.writeCursor.writeTerminate()
+          const termFrame = this.writeCursor.toUint8Array()
+          this.writeCursor.reset()
           sock.cork()
-          sock.write(encodeTerminate(), undefined, () => {
+          sock.write(termFrame, undefined, () => {
             sock.once('finish', onDone)
             sock.end()
           })
@@ -910,6 +907,10 @@ export class PgClient {
       })
     })()
     return this.closePromise
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.close()
   }
 
   destroy(err?: Error): void {
@@ -1089,19 +1090,26 @@ export class PgClient {
     }
   }
 
-  private drainPendingCloseFrames(): Uint8Array[] {
+  private writePendingCloses(cursor: WireWriteCursor): void {
     if (this.pendingCloseStatements.length === 0) {
-      return []
+      return
     }
-    const frames: Uint8Array[] = []
     for (let i = 0; i < this.pendingCloseStatements.length; i++) {
       const stmtName = this.pendingCloseStatements[i]
       if (stmtName !== undefined) {
-        frames.push(encodeClose('S', stmtName))
+        cursor.writeClose('S', stmtName)
       }
     }
     this.pendingCloseStatements = []
-    return frames
+  }
+
+  private async flushWriteCursor(sock: Socket): Promise<void> {
+    try {
+      await this.writeBuffer(sock, this.writeCursor.view())
+    } finally {
+      this.writeCursor.reset()
+      this.writeCursor.shrinkIfOversized()
+    }
   }
 
   private async executeQueryDirect(
@@ -1155,13 +1163,12 @@ export class PgClient {
         paramBytes.push(encoded.bytes)
       }
 
-      const frames = this.drainPendingCloseFrames()
-      frames.push(
-        encodeBind('', cached.name, paramFormats, paramBytes, cachedFormats),
-        encodeExecute('', 0),
-        encodeSync(),
-      )
-      await this.writeBuffer(sock, concatChunks(frames))
+      this.writeCursor.reset()
+      this.writePendingCloses(this.writeCursor)
+      this.writeCursor.writeBind('', cached.name, paramFormats, paramBytes, cachedFormats)
+      this.writeCursor.writeExecute('', 0)
+      this.writeCursor.writeSync()
+      await this.flushWriteCursor(sock)
 
       const rows: PgRow[] = []
       const rawRows: (readonly PgValue[])[] = []
@@ -1281,15 +1288,14 @@ export class PgClient {
     }
 
     const stmtName = cacheEnabled ? this.preparedCache.nextStatementName() : ''
-    const frames = this.drainPendingCloseFrames()
-    frames.push(
-      encodeParse(stmtName, sql, inferredOids),
-      encodeDescribe('S', stmtName),
-      encodeBind('', stmtName, paramFormats, paramBytes, [0]),
-      encodeExecute('', 0),
-      encodeSync(),
-    )
-    await this.writeBuffer(sock, concatChunks(frames))
+    this.writeCursor.reset()
+    this.writePendingCloses(this.writeCursor)
+    this.writeCursor.writeParse(stmtName, sql, inferredOids)
+    this.writeCursor.writeDescribe('S', stmtName)
+    this.writeCursor.writeBind('', stmtName, paramFormats, paramBytes, [0])
+    this.writeCursor.writeExecute('', 0)
+    this.writeCursor.writeSync()
+    await this.flushWriteCursor(sock)
 
     let parseCompleted = false
     let describedParamOids: readonly number[] = inferredOids
@@ -1447,7 +1453,9 @@ export class PgClient {
     try {
       const sock = this.ensureReady()
       const rowMode: PgRowMode = opts?.rowMode ?? 'both'
-      await this.writeBuffer(sock, encodeSimpleQuery(sql))
+      this.writeCursor.reset()
+      this.writeCursor.writeSimpleQuery(sql)
+      await this.flushWriteCursor(sock)
 
       const results: SimpleQueryResult[] = []
       let currentFields: readonly PgFieldDescription[] = []
@@ -1591,7 +1599,22 @@ export class PgClient {
       const cacheEnabled = this.preparedCache.enabled
 
       const plans: PipelineItemPlan[] = []
-      const itemFrameGroups: Uint8Array[][] = []
+      const writeSpecs: (
+        | {
+            readonly cached: true
+            readonly stmtName: string
+            readonly paramFormats: readonly PgFormatCode[]
+            readonly paramBytes: readonly (Uint8Array | null)[]
+            readonly resultFormats: readonly PgFormatCode[]
+          }
+        | {
+            readonly cached: false
+            readonly sql: string
+            readonly inferredOids: readonly number[]
+            readonly paramFormats: readonly PgFormatCode[]
+            readonly paramBytes: readonly (Uint8Array | null)[]
+          }
+      )[] = []
 
       for (let i = 0; i < items.length; i++) {
         const item = items[i]
@@ -1624,10 +1647,13 @@ export class PgClient {
             resultFormats: cached.resultFormats,
             columnCodecs: cached.columnCodecs,
           })
-          itemFrameGroups.push([
-            encodeBind('', cached.name, paramFormats, paramBytes, cached.resultFormats),
-            encodeExecute('', 0),
-          ])
+          writeSpecs.push({
+            cached: true,
+            stmtName: cached.name,
+            paramFormats,
+            paramBytes,
+            resultFormats: cached.resultFormats,
+          })
         } else {
           // Unnamed statement + safe text format so mid-pipeline failure never pollutes LRU
           const paramFormats: PgFormatCode[] = []
@@ -1645,60 +1671,62 @@ export class PgClient {
             resultFormats: [0],
             columnCodecs: [],
           })
-          itemFrameGroups.push([
-            encodeParse('', item.sql, inferredOids),
-            encodeDescribe('S', ''),
-            encodeBind('', '', paramFormats, paramBytes, [0]),
-            encodeExecute('', 0),
-          ])
+          writeSpecs.push({
+            cached: false,
+            sql: item.sql,
+            inferredOids,
+            paramFormats,
+            paramBytes,
+          })
         }
       }
 
       // Start reading backend responses CONCURRENTLY before writing to prevent TCP deadlock
       const readPromise = this.readPipelineResponses(plans, rowMode)
 
-      const pendingCloses = this.drainPendingCloseFrames()
-      let batchFrames: Uint8Array[] = pendingCloses
-      let batchBytes = 0
-      for (let i = 0; i < batchFrames.length; i++) {
-        const f = batchFrames[i]
-        if (f !== undefined) batchBytes += f.length
-      }
+      this.writeCursor.reset()
+      this.writePendingCloses(this.writeCursor)
       let itemsInBatch = 0
 
       let writeErr: unknown = undefined
       try {
-        for (let i = 0; i < itemFrameGroups.length; i++) {
-          const group = itemFrameGroups[i]
-          if (group === undefined) continue
-          for (let j = 0; j < group.length; j++) {
-            const frame = group[j]
-            if (frame !== undefined) {
-              batchFrames.push(frame)
-              batchBytes += frame.length
-            }
+        for (let i = 0; i < writeSpecs.length; i++) {
+          const spec = writeSpecs[i]
+          if (spec === undefined) continue
+          if (spec.cached) {
+            this.writeCursor.writeBind(
+              '',
+              spec.stmtName,
+              spec.paramFormats,
+              spec.paramBytes,
+              spec.resultFormats,
+            )
+            this.writeCursor.writeExecute('', 0)
+          } else {
+            this.writeCursor.writeParse('', spec.sql, spec.inferredOids)
+            this.writeCursor.writeDescribe('S', '')
+            this.writeCursor.writeBind('', '', spec.paramFormats, spec.paramBytes, [0])
+            this.writeCursor.writeExecute('', 0)
           }
           itemsInBatch += 1
 
-          const isLast = i === itemFrameGroups.length - 1
+          const isLast = i === writeSpecs.length - 1
           if (isLast) {
-            batchFrames.push(encodeSync())
-            await this.writeBuffer(sock, concatChunks(batchFrames))
-            batchFrames = []
-            batchBytes = 0
+            this.writeCursor.writeSync()
+            await this.flushWriteCursor(sock)
             itemsInBatch = 0
           } else if (
             itemsInBatch >= PIPELINE_FLUSH_BATCH_ITEMS ||
-            batchBytes >= PIPELINE_FLUSH_BATCH_BYTES
+            this.writeCursor.length >= PIPELINE_FLUSH_BATCH_BYTES
           ) {
-            batchFrames.push(encodeFlush())
-            await this.writeBuffer(sock, concatChunks(batchFrames))
-            batchFrames = []
-            batchBytes = 0
+            this.writeCursor.writeFlush()
+            await this.flushWriteCursor(sock)
             itemsInBatch = 0
           }
         }
       } catch (err) {
+        this.writeCursor.reset()
+        this.writeCursor.shrinkIfOversized()
         writeErr = err
       }
 
@@ -1945,13 +1973,12 @@ export class PgClient {
     try {
       const sock = this.ensureReady()
       const stmtName = this.preparedCache.nextStatementName()
-      const frames = this.drainPendingCloseFrames()
-      frames.push(
-        encodeParse(stmtName, sql, paramOids),
-        encodeDescribe('S', stmtName),
-        encodeSync(),
-      )
-      await this.writeBuffer(sock, concatChunks(frames))
+      this.writeCursor.reset()
+      this.writePendingCloses(this.writeCursor)
+      this.writeCursor.writeParse(stmtName, sql, paramOids)
+      this.writeCursor.writeDescribe('S', stmtName)
+      this.writeCursor.writeSync()
+      await this.flushWriteCursor(sock)
 
       let describedParamOids: readonly number[] = paramOids
       let fields: readonly PgFieldDescription[] = []
@@ -2049,13 +2076,12 @@ export class PgClient {
                         paramBytes.push(encoded.bytes)
                       }
 
-                      const execFrames = owner.drainPendingCloseFrames()
-                      execFrames.push(
-                        encodeBind('', stmtName, paramFormats, paramBytes, snapFormats),
-                        encodeExecute('', 0),
-                        encodeSync(),
-                      )
-                      await owner.writeBuffer(activeSock, concatChunks(execFrames))
+                      owner.writeCursor.reset()
+                      owner.writePendingCloses(owner.writeCursor)
+                      owner.writeCursor.writeBind('', stmtName, paramFormats, paramBytes, snapFormats)
+                      owner.writeCursor.writeExecute('', 0)
+                      owner.writeCursor.writeSync()
+                      await owner.flushWriteCursor(activeSock)
 
                       const rows: PgRow[] = []
                       const rawRows: (readonly PgValue[])[] = []
@@ -2175,8 +2201,10 @@ export class PgClient {
                       return
                     }
                     const activeSock = owner.ensureReady()
-                    const closeFrames = concatChunks([encodeClose('S', stmtName), encodeSync()])
-                    await owner.writeBuffer(activeSock, closeFrames)
+                    owner.writeCursor.reset()
+                    owner.writeCursor.writeClose('S', stmtName)
+                    owner.writeCursor.writeSync()
+                    await owner.flushWriteCursor(activeSock)
                     let closeErr: PgDatabaseError | undefined = undefined
                     while (true) {
                       const reply = await owner.readNextMessage()

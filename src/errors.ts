@@ -1,5 +1,7 @@
 // Structured PostgreSQL errors, error codes, and shared ErrorResponse/NoticeResponse diagnostic parser.
 
+import { U8x16 } from '#simd'
+
 // Connection errors (1001-1007)
 export const PG_ERR_CONNECT_FAILED = 1001
 export const PG_ERR_CONNECTION_DROPPED = 1002
@@ -239,7 +241,7 @@ export function parseDiagnosticFields(
       break
     }
     pos += 1
-    const nulPos = bytes.indexOf(0, pos)
+    const nulPos = U8x16.findByte(bytes, 0, pos)
     if (nulPos === -1 || nulPos >= end) {
       throw pgProtocolError(PG_ERR_INVALID_MESSAGE, 'Unterminated diagnostic field string')
     }

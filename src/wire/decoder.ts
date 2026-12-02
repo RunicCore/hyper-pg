@@ -1,3 +1,4 @@
+import { U8x16 } from '#simd'
 import {
   PG_ERR_INVALID_MESSAGE,
   PG_ERR_MAX_MESSAGE_SIZE,
@@ -63,7 +64,7 @@ function parseFormatCode(value: number): PgFormatCode {
 }
 
 function readCStringEnd(buf: Uint8Array, pos: number, end: number): number {
-  const nulPos = buf.indexOf(0, pos)
+  const nulPos = U8x16.findByte(buf, 0, pos)
   if (nulPos === -1 || nulPos >= end) {
     throw pgProtocolError(PG_ERR_INVALID_MESSAGE, 'Unterminated C-string in PostgreSQL wire message')
   }
