@@ -307,10 +307,13 @@ export class PgClient {
   private activeRowHandler: RawDataRowHandler | undefined = undefined
   private activeReject: ((err: Error) => void) | undefined = undefined
   private pendingCloseStatements: string[] = []
-  private queueTail: Promise<void> = Promise.resolve()
+  private queueInFlight = false
+  private queueWaiters: (() => void)[] = []
+  private queueWaiterHead = 0
+  private queueDrainPromise: Promise<void> | undefined = undefined
+  private queueDrainResolve: (() => void) | undefined = undefined
   private queueTicketSeq = 0
   private activeQueueTicket = 0
-  private activeQueueRelease: (() => void) | undefined = undefined
 
   private fatalError: PgError | undefined = undefined
   private connected = false
@@ -678,23 +681,27 @@ export class PgClient {
     }
   }
 
-  async query(
+  query(
     sql: string,
     params?: readonly PgParam[],
     opts?: QueryOptions,
   ): Promise<QueryResult> {
     if (opts?.signal !== undefined && opts.signal.aborted) {
-      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0)
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0),
+      )
     }
     if (this.closed || this.closing) {
-      throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
+      return Promise.reject(pgConnectionError(PG_ERR_CLOSED, 'Client is closed'))
     }
-    const ticket = await this.acquireQueueTurn()
-    try {
-      return await this.executeQueryDirect(sql, params ?? [], opts)
-    } finally {
-      this.releaseQueueTurn(ticket)
+    const fastTicket = this.tryAcquireQueueTurnSync()
+    if (fastTicket !== 0) {
+      if (!this.needsCancellation(opts)) {
+        return this.executeExtendedOnce(sql, params ?? [], opts, false, fastTicket)
+      }
+      return this.runCanceledQuery(fastTicket, sql, params ?? [], opts)
     }
+    return this.runQueuedQuery(sql, params ?? [], opts)
   }
 
   async simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
@@ -704,7 +711,8 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const ticket = await this.acquireQueueTurn()
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
     try {
       return await this.executeSimpleDirect(sql, opts)
     } finally {
@@ -725,7 +733,8 @@ export class PgClient {
     if (items.length === 0) {
       return []
     }
-    const ticket = await this.acquireQueueTurn()
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
     try {
       return await this.executePipelineDirect(items, opts)
     } finally {
@@ -744,7 +753,8 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const ticket = await this.acquireQueueTurn()
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
     try {
       return await this.executePrepareDirect(sql, paramOids ?? [], opts)
     } finally {
@@ -753,7 +763,8 @@ export class PgClient {
   }
 
   async registerTypes(typeNames: readonly string[]): Promise<void> {
-    const ticket = await this.acquireQueueTurn()
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
     try {
       this.ensureReady()
       if (this._txStatus !== 'I') {
@@ -788,7 +799,8 @@ export class PgClient {
     if (this.closed || this.closing) {
       throw pgConnectionError(PG_ERR_CLOSED, 'Client is closed')
     }
-    const ticket = await this.acquireQueueTurn()
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
     try {
       this.ensureReady()
       const session: PgExclusiveSession = new ClientExclusiveSession(
@@ -847,11 +859,14 @@ export class PgClient {
     }
     this.closing = true
     this.closePromise = (async (): Promise<void> => {
-      // Wait for any already-queued operations to settle before terminating
-      try {
-        await this.queueTail
-      } catch {
-        // Individual operation callers already received their errors
+      // Wait for any already-queued or in-flight operations to settle before terminating
+      const drain = this.waitForQueueDrain()
+      if (drain !== undefined) {
+        try {
+          await drain
+        } catch {
+          // Individual operation callers already received their errors
+        }
       }
       if (this.closed) {
         return
@@ -978,29 +993,79 @@ export class PgClient {
     return this.socket
   }
 
-  private async acquireQueueTurn(): Promise<number> {
-    const previous = this.queueTail
-    const releaser: { fn: (() => void) | undefined } = { fn: undefined }
-    const next = new Promise<void>((resolve) => {
-      releaser.fn = resolve
-    })
-    this.queueTail = next
+  private tryAcquireQueueTurnSync(): number {
+    if (this.queueInFlight || this.queueWaiterHead < this.queueWaiters.length) {
+      return 0
+    }
+    this.queueInFlight = true
     const ticket = ++this.queueTicketSeq
-
-    await previous
     this.activeQueueTicket = ticket
-    this.activeQueueRelease = releaser.fn
     return ticket
+  }
+
+  private acquireQueueTurn(): number | Promise<number> {
+    const fast = this.tryAcquireQueueTurnSync()
+    if (fast !== 0) {
+      return fast
+    }
+    return new Promise<number>((resolve) => {
+      this.queueWaiters.push(() => {
+        const ticket = ++this.queueTicketSeq
+        this.activeQueueTicket = ticket
+        resolve(ticket)
+      })
+    })
   }
 
   private releaseQueueTurn(ticket: number): void {
     if (this.activeQueueTicket !== ticket) return
-    const fn = this.activeQueueRelease
-    this.activeQueueRelease = undefined
     this.activeQueueTicket = 0
-    if (fn !== undefined) {
-      fn()
+    if (this.queueWaiterHead < this.queueWaiters.length) {
+      const wake = this.queueWaiters[this.queueWaiterHead]
+      this.queueWaiterHead += 1
+      if (this.queueWaiterHead >= this.queueWaiters.length) {
+        this.queueWaiters = []
+        this.queueWaiterHead = 0
+      } else if (
+        this.queueWaiterHead >= 64 &&
+        this.queueWaiterHead * 2 >= this.queueWaiters.length
+      ) {
+        this.queueWaiters = this.queueWaiters.slice(this.queueWaiterHead)
+        this.queueWaiterHead = 0
+      }
+      if (wake !== undefined) {
+        wake()
+        return
+      }
     }
+    this.queueInFlight = false
+    const drainResolve = this.queueDrainResolve
+    if (drainResolve !== undefined) {
+      this.queueDrainResolve = undefined
+      this.queueDrainPromise = undefined
+      drainResolve()
+    }
+  }
+
+  private waitForQueueDrain(): Promise<void> | undefined {
+    if (!this.queueInFlight && this.queueWaiterHead >= this.queueWaiters.length) {
+      return undefined
+    }
+    if (this.queueDrainPromise === undefined) {
+      this.queueDrainPromise = new Promise<void>((resolve) => {
+        this.queueDrainResolve = resolve
+      })
+    }
+    return this.queueDrainPromise
+  }
+
+  private needsCancellation(opts: QueryOptions | undefined): boolean {
+    if (opts?.signal !== undefined) {
+      return true
+    }
+    const effectiveTimeoutMs =
+      opts?.timeoutMs !== undefined ? opts.timeoutMs : this.config.queryTimeoutMs
+    return effectiveTimeoutMs > 0
   }
 
   private beginCancellation(opts: QueryOptions | undefined): {
@@ -1113,23 +1178,80 @@ export class PgClient {
     this.pendingCloseStatements = []
   }
 
-  private async flushWriteCursor(sock: Socket): Promise<void> {
+  private flushWriteCursor(sock: Socket, copy = false): Promise<void> | undefined {
+    const bytes = copy ? this.writeCursor.toUint8Array() : this.writeCursor.view()
+    let pending: Promise<void> | undefined
     try {
-      await this.writeBuffer(sock, this.writeCursor.view())
-    } finally {
+      pending = this.writeBuffer(sock, bytes)
+    } catch (err) {
       this.writeCursor.reset()
       this.writeCursor.shrinkIfOversized()
+      throw err
+    }
+    if (pending === undefined) {
+      this.writeCursor.reset()
+      this.writeCursor.shrinkIfOversized()
+      return undefined
+    }
+    return pending.finally(() => {
+      this.writeCursor.reset()
+      this.writeCursor.shrinkIfOversized()
+    })
+  }
+
+  private async runCanceledQuery(
+    ticket: number,
+    sql: string,
+    params: readonly PgParam[],
+    opts: QueryOptions | undefined,
+  ): Promise<QueryResult> {
+    try {
+      const cancel = this.beginCancellation(opts)
+      try {
+        return await this.executeExtendedOnce(sql, params, opts, false, 0)
+      } catch (err) {
+        return cancel.rethrow(err)
+      } finally {
+        cancel.cleanup()
+      }
+    } finally {
+      this.releaseQueueTurn(ticket)
     }
   }
 
-  private async executeQueryDirect(
+  private async runQueuedQuery(
+    sql: string,
+    params: readonly PgParam[],
+    opts: QueryOptions | undefined,
+  ): Promise<QueryResult> {
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
+    try {
+      return await this.executeQueryDirect(sql, params, opts)
+    } finally {
+      this.releaseQueueTurn(ticket)
+    }
+  }
+
+  private executeQueryDirect(
+    sql: string,
+    params: readonly PgParam[],
+    opts: QueryOptions | undefined,
+  ): Promise<QueryResult> {
+    if (!this.needsCancellation(opts)) {
+      return this.executeExtendedOnce(sql, params, opts, false, 0)
+    }
+    return this.executeQueryDirectCanceled(sql, params, opts)
+  }
+
+  private async executeQueryDirectCanceled(
     sql: string,
     params: readonly PgParam[],
     opts: QueryOptions | undefined,
   ): Promise<QueryResult> {
     const cancel = this.beginCancellation(opts)
     try {
-      return await this.executeExtendedOnce(sql, params, opts, false)
+      return await this.executeExtendedOnce(sql, params, opts, false, 0)
     } catch (err) {
       return cancel.rethrow(err)
     } finally {
@@ -1142,7 +1264,9 @@ export class PgClient {
     params: readonly PgParam[],
     opts: QueryOptions | undefined,
     isRetry: boolean,
+    releaseTicket: number,
   ): Promise<QueryResult> {
+    try {
     const sock = this.ensureReady()
     const rowMode: PgRowMode = opts?.rowMode ?? 'both'
 
@@ -1178,7 +1302,8 @@ export class PgClient {
       this.writeCursor.writeBind('', cached.name, paramFormats, paramBytes, cachedFormats)
       this.writeCursor.writeExecute('', 0)
       this.writeCursor.writeSync()
-      await this.flushWriteCursor(sock)
+      const pending = this.flushWriteCursor(sock)
+      if (pending !== undefined) await pending
 
       const rows: PgRow[] = []
       const rawRows: (readonly PgValue[])[] = []
@@ -1279,7 +1404,7 @@ export class PgClient {
           this.preparedCache.deleteByKey(cacheKey)
           this.pendingCloseStatements.push(cached.name)
           if (this._txStatus === 'I' && !isRetry) {
-            return this.executeExtendedOnce(sql, params, opts, true)
+            return await this.executeExtendedOnce(sql, params, opts, true, 0)
           }
         }
         throw err
@@ -1305,7 +1430,8 @@ export class PgClient {
     this.writeCursor.writeBind('', stmtName, paramFormats, paramBytes, [0])
     this.writeCursor.writeExecute('', 0)
     this.writeCursor.writeSync()
-    await this.flushWriteCursor(sock)
+    const pending = this.flushWriteCursor(sock)
+    if (pending !== undefined) await pending
 
     let parseCompleted = false
     let describedParamOids: readonly number[] = inferredOids
@@ -1453,19 +1579,25 @@ export class PgClient {
           return true
       }
     })
+    } finally {
+      if (releaseTicket !== 0) {
+        this.releaseQueueTurn(releaseTicket)
+      }
+    }
   }
 
   private async executeSimpleDirect(
     sql: string,
     opts: QueryOptions | undefined,
   ): Promise<readonly SimpleQueryResult[]> {
-    const cancel = this.beginCancellation(opts)
+    const cancel = this.needsCancellation(opts) ? this.beginCancellation(opts) : undefined
     try {
       const sock = this.ensureReady()
       const rowMode: PgRowMode = opts?.rowMode ?? 'both'
       this.writeCursor.reset()
       this.writeCursor.writeSimpleQuery(sql)
-      await this.flushWriteCursor(sock)
+      const pending = this.flushWriteCursor(sock)
+      if (pending !== undefined) await pending
 
       const results: SimpleQueryResult[] = []
       let currentFields: readonly PgFieldDescription[] = []
@@ -1592,9 +1724,10 @@ export class PgClient {
         }
       })
     } catch (err) {
-      return cancel.rethrow(err)
+      if (cancel !== undefined) return cancel.rethrow(err)
+      throw err
     } finally {
-      cancel.cleanup()
+      if (cancel !== undefined) cancel.cleanup()
     }
   }
 
@@ -1602,7 +1735,7 @@ export class PgClient {
     items: readonly PipelineItem[],
     opts: QueryOptions | undefined,
   ): Promise<readonly PipelineItemResult[]> {
-    const cancel = this.beginCancellation(opts)
+    const cancel = this.needsCancellation(opts) ? this.beginCancellation(opts) : undefined
     try {
       const sock = this.ensureReady()
       const rowMode: PgRowMode = opts?.rowMode ?? 'both'
@@ -1723,14 +1856,16 @@ export class PgClient {
           const isLast = i === writeSpecs.length - 1
           if (isLast) {
             this.writeCursor.writeSync()
-            await this.flushWriteCursor(sock)
+            const pending = this.flushWriteCursor(sock)
+            if (pending !== undefined) await pending
             itemsInBatch = 0
           } else if (
             itemsInBatch >= PIPELINE_FLUSH_BATCH_ITEMS ||
             this.writeCursor.length >= PIPELINE_FLUSH_BATCH_BYTES
           ) {
             this.writeCursor.writeFlush()
-            await this.flushWriteCursor(sock)
+            const pending = this.flushWriteCursor(sock, true)
+            if (pending !== undefined) await pending
             itemsInBatch = 0
           }
         }
@@ -1751,9 +1886,10 @@ export class PgClient {
 
       return await readPromise
     } catch (err) {
-      return cancel.rethrow(err)
+      if (cancel !== undefined) return cancel.rethrow(err)
+      throw err
     } finally {
-      cancel.cleanup()
+      if (cancel !== undefined) cancel.cleanup()
     }
   }
 
@@ -1979,7 +2115,7 @@ export class PgClient {
     paramOids: readonly number[],
     opts: QueryOptions | undefined,
   ): Promise<PreparedStatement> {
-    const cancel = this.beginCancellation(opts)
+    const cancel = this.needsCancellation(opts) ? this.beginCancellation(opts) : undefined
     try {
       const sock = this.ensureReady()
       const stmtName = this.preparedCache.nextStatementName()
@@ -1988,7 +2124,8 @@ export class PgClient {
       this.writeCursor.writeParse(stmtName, sql, paramOids)
       this.writeCursor.writeDescribe('S', stmtName)
       this.writeCursor.writeSync()
-      await this.flushWriteCursor(sock)
+      const pending = this.flushWriteCursor(sock)
+      if (pending !== undefined) await pending
 
       let describedParamOids: readonly number[] = paramOids
       let fields: readonly PgFieldDescription[] = []
@@ -2052,9 +2189,12 @@ export class PgClient {
                   )
                 }
                 return (async (): Promise<QueryResult> => {
-                  const ticket = await owner.acquireQueueTurn()
+                  const turn = owner.acquireQueueTurn()
+                  const ticket = typeof turn === 'number' ? turn : await turn
                   try {
-                    const execCancel = owner.beginCancellation(execOpts)
+                    const execCancel = owner.needsCancellation(execOpts)
+                      ? owner.beginCancellation(execOpts)
+                      : undefined
                     try {
                       if (closedStmt) {
                         throw pgConnectionError(
@@ -2091,7 +2231,8 @@ export class PgClient {
                       owner.writeCursor.writeBind('', stmtName, paramFormats, paramBytes, snapFormats)
                       owner.writeCursor.writeExecute('', 0)
                       owner.writeCursor.writeSync()
-                      await owner.flushWriteCursor(activeSock)
+                      const pending = owner.flushWriteCursor(activeSock)
+                      if (pending !== undefined) await pending
 
                       const rows: PgRow[] = []
                       const rawRows: (readonly PgValue[])[] = []
@@ -2190,9 +2331,10 @@ export class PgClient {
                         },
                       )
                     } catch (err) {
-                      return execCancel.rethrow(err)
+                      if (execCancel !== undefined) return execCancel.rethrow(err)
+                      throw err
                     } finally {
-                      execCancel.cleanup()
+                      if (execCancel !== undefined) execCancel.cleanup()
                     }
                   } finally {
                     owner.releaseQueueTurn(ticket)
@@ -2205,7 +2347,8 @@ export class PgClient {
                 }
                 closedStmt = true
                 return (async (): Promise<void> => {
-                  const ticket = await owner.acquireQueueTurn()
+                  const turn = owner.acquireQueueTurn()
+                  const ticket = typeof turn === 'number' ? turn : await turn
                   try {
                     if (owner.closed || owner.fatalError !== undefined || owner.socket === undefined) {
                       return
@@ -2214,7 +2357,8 @@ export class PgClient {
                     owner.writeCursor.reset()
                     owner.writeCursor.writeClose('S', stmtName)
                     owner.writeCursor.writeSync()
-                    await owner.flushWriteCursor(activeSock)
+                    const pending = owner.flushWriteCursor(activeSock)
+                    if (pending !== undefined) await pending
                     let closeErr: PgDatabaseError | undefined = undefined
                     while (true) {
                       const reply = await owner.readNextMessage()
@@ -2256,41 +2400,68 @@ export class PgClient {
         }
       }
     } catch (err) {
-      return cancel.rethrow(err)
+      if (cancel !== undefined) return cancel.rethrow(err)
+      throw err
     } finally {
-      cancel.cleanup()
+      if (cancel !== undefined) cancel.cleanup()
     }
   }
 
   private writeFrames(chunks: readonly Uint8Array[]): Promise<void> {
     const sock = this.ensureReady()
-    return this.writeBuffer(sock, concatChunks(chunks))
+    const pending = this.writeBuffer(sock, concatChunks(chunks))
+    return pending !== undefined ? pending : Promise.resolve()
   }
 
-  private writeBuffer(sock: Socket, buf: Uint8Array): Promise<void> {
+  private writeBuffer(sock: Socket, buf: Uint8Array): Promise<void> | undefined {
     if (buf.length === 0) {
-      return Promise.resolve()
+      return undefined
+    }
+    if (sock.destroyed) {
+      throw pgConnectionError(PG_ERR_CONNECTION_DROPPED, 'Socket write failed: socket is destroyed')
+    }
+    let ok: boolean
+    try {
+      ok = sock.write(buf)
+    } catch (err) {
+      throw toPgError(err, PG_ERR_CONNECTION_DROPPED, 'Socket write failed')
+    }
+    if (ok) {
+      return undefined
+    }
+    if (sock.destroyed) {
+      throw pgConnectionError(PG_ERR_CONNECTION_DROPPED, 'Socket closed while draining write')
     }
     return new Promise<void>((resolve, reject) => {
       let settled = false
-      const done = (err?: Error | null): void => {
+      const cleanup = (): void => {
+        sock.off('drain', onDrain)
+        sock.off('error', onError)
+        sock.off('close', onClose)
+      }
+      const onDrain = (): void => {
         if (settled) return
         settled = true
-        if (err !== undefined && err !== null) {
-          reject(toPgError(err, PG_ERR_CONNECTION_DROPPED, 'Socket write failed'))
-        } else {
-          resolve()
-        }
+        cleanup()
+        resolve()
       }
-
-      try {
-        sock.cork()
-        sock.write(buf, undefined, done)
-      } catch (err) {
-        done(unknownToError(err))
-      } finally {
-        sock.uncork()
+      const onError = (err: Error): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(toPgError(err, PG_ERR_CONNECTION_DROPPED, 'Socket write failed'))
       }
+      const onClose = (): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(
+          pgConnectionError(PG_ERR_CONNECTION_DROPPED, 'Socket closed while draining write'),
+        )
+      }
+      sock.once('drain', onDrain)
+      sock.once('error', onError)
+      sock.once('close', onClose)
     })
   }
 
