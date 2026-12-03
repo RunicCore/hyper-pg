@@ -2,6 +2,7 @@
 // Core only: zero imports from @hyperts/{threads,di,schema}; zero module-level heap state.
 
 import { PgClient } from './client/client.ts'
+import type { PgPoolConfig } from './config.ts'
 import type {
   PipelineItem,
   PipelineItemResult,
@@ -173,6 +174,7 @@ export interface PgSqlDb extends AsyncDisposable {
     fn: (pipe: PgSqlPipeline) => Promise<T>,
     options?: SqlQueryOptions,
   ): Promise<T>
+  close(): Promise<void>
   [Symbol.asyncDispose](): Promise<void>
 }
 
@@ -727,6 +729,10 @@ class TransactionSqlDb implements PgSqlDb {
     )
   }
 
+  close(): Promise<void> {
+    return this[Symbol.asyncDispose]()
+  }
+
   [Symbol.asyncDispose](): Promise<void> {
     return Promise.resolve()
   }
@@ -885,6 +891,10 @@ class ClientSqlDb implements PgSqlDb {
     )
   }
 
+  close(): Promise<void> {
+    return this[Symbol.asyncDispose]()
+  }
+
   [Symbol.asyncDispose](): Promise<void> {
     return Promise.resolve()
   }
@@ -893,9 +903,11 @@ class ClientSqlDb implements PgSqlDb {
 class PoolSqlDb implements PgSqlDb {
   readonly dialect: 'postgres' = 'postgres'
   private readonly pool: PgPool
+  private readonly ownsPool: boolean
 
-  constructor(pool: PgPool) {
+  constructor(pool: PgPool, ownsPool = false) {
     this.pool = pool
+    this.ownsPool = ownsPool
   }
 
   async all(
@@ -1036,28 +1048,43 @@ class PoolSqlDb implements PgSqlDb {
     }
   }
 
+  close(): Promise<void> {
+    return this.ownsPool ? this.pool.close() : Promise.resolve()
+  }
+
   [Symbol.asyncDispose](): Promise<void> {
-    return Promise.resolve()
+    return this.close()
   }
 }
 
-export function createPgSqlDb(target: PgPool | PgClient): PgSqlDb {
-  if (target.config.int8AsNumber) {
+function assertSqlDbConfig(int8AsNumber: boolean, timestamptzMode: string): void {
+  if (int8AsNumber) {
     throw pgConnectionError(
       PG_ERR_INVALID_CONFIG,
       'createPgSqlDb requires int8AsNumber: false so PostgreSQL int8 decodes as bigint',
     )
   }
-  if (target.config.timestamptzMode !== 'date') {
+  if (timestamptzMode !== 'date') {
     throw pgConnectionError(
       PG_ERR_INVALID_CONFIG,
       "createPgSqlDb requires timestamptzMode: 'date' so PostgreSQL timestamptz decodes as Date",
     )
   }
+}
+
+export function createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDb {
   if (target instanceof PgPool) {
-    return new PoolSqlDb(target)
+    assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
+    return new PoolSqlDb(target, false)
   }
-  return new ClientSqlDb(target)
+  if (target instanceof PgClient) {
+    assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
+    return new ClientSqlDb(target)
+  }
+  assertSqlDbConfig(target.int8AsNumber === true, target.timestamptzMode ?? 'date')
+  const pool = new PgPool(target)
+  assertSqlDbConfig(pool.config.int8AsNumber, pool.config.timestamptzMode)
+  return new PoolSqlDb(pool, true)
 }
 
 // ---------------------------------------------------------------------------
