@@ -123,6 +123,13 @@ function decodeColumnsIntoTargets(
   return true
 }
 
+function ignoreDataRowCell(
+  _colIndex: number,
+  _buf: Uint8Array,
+  _offset: number,
+  _length: number,
+): void {}
+
 export function decodeDataRowBufferInPlace(
   buf: Uint8Array,
   start: number,
@@ -135,6 +142,7 @@ export function decodeDataRowBufferInPlace(
   errorBox: DecodeErrorBox,
 ): void {
   if (errorBox.error !== undefined) {
+    scanDataRowInPlace(buf, start, end, ignoreDataRowCell)
     return
   }
   switch (sink.kind) {

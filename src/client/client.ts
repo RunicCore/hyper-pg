@@ -1437,9 +1437,6 @@ export class PgClient {
       let dbError: PgDatabaseError | undefined = undefined
 
       const rowHandler: RawDataRowHandler = (buf, payloadStart, payloadEnd): void => {
-        if (errorBox.error !== undefined || dbError !== undefined) {
-          return
-        }
         decodeDataRowBufferInPlace(
           buf,
           payloadStart,
@@ -1582,9 +1579,6 @@ export class PgClient {
             const snapFormats = textFormats
             const snapCodecs = columnCodecs
             setRowHandler((buf, payloadStart, payloadEnd) => {
-              if (errorBox.error !== undefined || dbError !== undefined) {
-                return
-              }
               decodeDataRowBufferInPlace(
                 buf,
                 payloadStart,
