@@ -16,6 +16,7 @@ import {
   PG_ERR_QUERY_CANCELED,
   PG_ERR_SCHEMA_ROW_COUNT,
   PG_ERR_UNEXPECTED_STATE,
+  assertNever,
   pgConnectionError,
   pgProtocolError,
   pgSchemaError,
@@ -398,11 +399,64 @@ function extractRunResult(q: SqlQuery, res: QueryResult): SqlRunResult {
   return { changes: res.rowCount }
 }
 
+function noop(): void {}
+
+function combineAbortSignals(
+  baseSignal: AbortSignal | undefined,
+  extraSignals: readonly AbortSignal[],
+): { readonly signal: AbortSignal | undefined; readonly cleanup: () => void } {
+  const unique: AbortSignal[] = []
+  if (baseSignal !== undefined) {
+    unique.push(baseSignal)
+  }
+  for (let i = 0; i < extraSignals.length; i++) {
+    const s = extraSignals[i]
+    if (s !== undefined && !unique.includes(s)) {
+      unique.push(s)
+    }
+  }
+  if (unique.length === 0) {
+    return { signal: undefined, cleanup: noop }
+  }
+  if (unique.length === 1) {
+    return { signal: unique[0], cleanup: noop }
+  }
+  const controller = new AbortController()
+  for (let i = 0; i < unique.length; i++) {
+    const s = unique[i]
+    if (s !== undefined && s.aborted) {
+      controller.abort()
+      return { signal: controller.signal, cleanup: noop }
+    }
+  }
+  const onAbort = (): void => {
+    controller.abort()
+  }
+  for (let i = 0; i < unique.length; i++) {
+    const s = unique[i]
+    if (s !== undefined) {
+      s.addEventListener('abort', onAbort, { once: true })
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: (): void => {
+      for (let i = 0; i < unique.length; i++) {
+        const s = unique[i]
+        if (s !== undefined) {
+          s.removeEventListener('abort', onAbort)
+        }
+      }
+    },
+  }
+}
+
 type QueuedPipelineEntry =
   | {
       readonly kind: 'all'
       readonly query: SqlQuery
       readonly item: PipelineItem
+      readonly signal: AbortSignal | undefined
       readonly resolve: (rows: SqlOutput[][]) => void
       readonly reject: (err: unknown) => void
     }
@@ -410,6 +464,7 @@ type QueuedPipelineEntry =
       readonly kind: 'one'
       readonly query: SqlQuery
       readonly item: PipelineItem
+      readonly signal: AbortSignal | undefined
       readonly resolve: (row: SqlOutput[] | undefined) => void
       readonly reject: (err: unknown) => void
     }
@@ -417,6 +472,7 @@ type QueuedPipelineEntry =
       readonly kind: 'run'
       readonly query: SqlQuery
       readonly item: PipelineItem
+      readonly signal: AbortSignal | undefined
       readonly resolve: (res: SqlRunResult) => void
       readonly reject: (err: unknown) => void
     }
@@ -464,6 +520,7 @@ class SqlPipelineRunner implements PgSqlPipeline {
         kind: 'all',
         query: q,
         item: { sql: q.text, params: toPgParams(params) },
+        signal: options?.signal,
         resolve,
         reject,
       })
@@ -488,6 +545,7 @@ class SqlPipelineRunner implements PgSqlPipeline {
         kind: 'one',
         query: q,
         item: { sql: q.text, params: toPgParams(params) },
+        signal: options?.signal,
         resolve,
         reject,
       })
@@ -512,6 +570,7 @@ class SqlPipelineRunner implements PgSqlPipeline {
         kind: 'run',
         query: q,
         item: { sql: q.text, params: toPgParams(params) },
+        signal: options?.signal,
         resolve,
         reject,
       })
@@ -555,16 +614,30 @@ class SqlPipelineRunner implements PgSqlPipeline {
 
   private async executeBatch(batch: readonly QueuedPipelineEntry[]): Promise<void> {
     const items: PipelineItem[] = []
+    const extraSignals: AbortSignal[] = []
     for (let i = 0; i < batch.length; i++) {
       const entry = batch[i]
       if (entry !== undefined) {
         items.push(entry.item)
+        if (entry.signal !== undefined) {
+          extraSignals.push(entry.signal)
+        }
       }
     }
 
+    const combined = combineAbortSignals(this.queryOpts.signal, extraSignals)
+    const batchOpts: QueryOptions =
+      combined.signal === this.queryOpts.signal
+        ? this.queryOpts
+        : {
+            rowMode: this.queryOpts.rowMode,
+            timeoutMs: this.queryOpts.timeoutMs,
+            signal: combined.signal,
+          }
+
     let results: readonly PipelineItemResult[]
     try {
-      results = await this.executePipeline(items, this.queryOpts)
+      results = await this.executePipeline(items, batchOpts)
     } catch (err) {
       for (let i = 0; i < batch.length; i++) {
         const entry = batch[i]
@@ -573,6 +646,8 @@ class SqlPipelineRunner implements PgSqlPipeline {
         }
       }
       return
+    } finally {
+      combined.cleanup()
     }
 
     for (let i = 0; i < batch.length; i++) {
@@ -738,9 +813,11 @@ class TransactionSqlDb implements PgSqlDb {
   }
 }
 
+type SavepointState = 'active' | 'committing' | 'closed'
+
 class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
   private readonly spName: string
-  private active = true
+  private state: SavepointState = 'active'
 
   constructor(tx: PgTransaction, registry: TypeRegistry | undefined, spName: string) {
     super(tx, registry, spName)
@@ -748,29 +825,66 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
   }
 
   protected override assertActive(): void {
-    if (!this.active) {
-      throw pgConnectionError(PG_ERR_CLOSED, 'Transaction handle is closed')
+    switch (this.state) {
+      case 'active':
+        return
+      case 'committing':
+        throw pgProtocolError(
+          PG_ERR_UNEXPECTED_STATE,
+          `Savepoint '${this.spName}' commit is already in progress`,
+        )
+      case 'closed':
+        throw pgConnectionError(PG_ERR_CLOSED, 'Transaction handle is closed')
+      default:
+        assertNever(this.state)
     }
   }
 
   async commit(): Promise<void> {
     this.assertActive()
-    this.active = false
-    await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+    this.state = 'committing'
+    try {
+      await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+      this.state = 'closed'
+    } catch (err) {
+      this.state = 'active'
+      throw err
+    }
   }
 
   async rollback(): Promise<void> {
-    if (!this.active) {
-      return
+    switch (this.state) {
+      case 'closed':
+        return
+      case 'committing':
+        throw pgProtocolError(
+          PG_ERR_UNEXPECTED_STATE,
+          `Cannot roll back savepoint '${this.spName}' while commit is in progress`,
+        )
+      case 'active':
+        this.state = 'closed'
+        await this.tx.query(`ROLLBACK TO SAVEPOINT ${this.spName}`)
+        await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+        return
+      default:
+        assertNever(this.state)
     }
-    this.active = false
-    await this.tx.query(`ROLLBACK TO SAVEPOINT ${this.spName}`)
-    await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
   }
 
   override async [Symbol.asyncDispose](): Promise<void> {
-    if (this.active) {
-      await this.rollback()
+    switch (this.state) {
+      case 'closed':
+        return
+      case 'committing':
+        throw pgProtocolError(
+          PG_ERR_UNEXPECTED_STATE,
+          `Cannot dispose savepoint '${this.spName}' while commit is in progress`,
+        )
+      case 'active':
+        await this.rollback()
+        return
+      default:
+        assertNever(this.state)
     }
   }
 }
@@ -878,6 +992,51 @@ export class PgSqlDatabase implements PgSqlDb {
       sqlOptsToQueryOptions(options),
     )
     return extractRunResult(q, res)
+  }
+
+  /**
+   * Executes a query and invokes `onRow` synchronously for each decoded row without
+   * allocating a `SqlOutput[][]` matrix.
+   *
+   * The `row` array passed to `onRow` is reused across rows within this query and
+   * must not be retained after `onRow` returns. `onRow` is never awaited.
+   */
+  async forEachRow(
+    q: SqlQuery,
+    params: readonly SqlValue[],
+    onRow: (row: readonly SqlOutput[]) => void,
+    options?: SqlQueryOptions,
+  ): Promise<void> {
+    const scratchOut: SqlOutput[] = []
+    const forwardRow = (row: readonly PgValue[]): void => {
+      scratchOut.length = row.length
+      for (let i = 0; i < row.length; i++) {
+        const cell = row[i]
+        scratchOut[i] = cell === undefined ? null : normalizeCell(cell)
+      }
+      onRow(scratchOut)
+    }
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        await borrowed.client.forEachRow(
+          q.text,
+          toPgParams(params),
+          forwardRow,
+          sqlOptsToQueryOptions(options),
+        )
+      } finally {
+        borrowed.release()
+      }
+      return
+    }
+    await this.target.forEachRow(
+      q.text,
+      toPgParams(params),
+      forwardRow,
+      sqlOptsToQueryOptions(options),
+    )
   }
 
   async transaction<T>(

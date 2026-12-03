@@ -1,6 +1,7 @@
 // Structured PostgreSQL errors, error codes, and shared ErrorResponse/NoticeResponse diagnostic parser.
 
 import { U8x16 } from '#simd'
+import { utf8Text, type Utf8Decoder } from './types/utf8.ts'
 
 // Connection errors (1001-1007)
 export const PG_ERR_CONNECT_FAILED = 1001
@@ -216,7 +217,7 @@ function parsePositiveDecimalInt(raw: string): number | undefined {
   return value > 0 ? value : undefined
 }
 
-export type Utf8Decoder = InstanceType<typeof TextDecoder>
+export type { Utf8Decoder } from './types/utf8.ts'
 
 export function parseDiagnosticFields(
   bytes: Uint8Array,
@@ -254,7 +255,7 @@ export function parseDiagnosticFields(
     if (nulPos === -1 || nulPos >= end) {
       throw pgProtocolError(PG_ERR_INVALID_MESSAGE, 'Unterminated diagnostic field string')
     }
-    const value = decoder.decode(bytes.subarray(pos, nulPos))
+    const value = utf8Text(bytes, pos, nulPos - pos, decoder)
     pos = nulPos + 1
 
     switch (fieldType) {

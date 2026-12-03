@@ -8,7 +8,7 @@ import {
   PG_ERR_MALFORMED_VALUE,
   pgProtocolError,
 } from '../errors.ts'
-import type { Utf8Decoder } from '../errors.ts'
+import { copyBytes, createUtf8Decoder, utf8Text, type Utf8Decoder } from './utf8.ts'
 import { isPgInterval, isPgParamArray, isPgTypedParam } from './values.ts'
 import type { PgInterval, PgParam, PgTimestampValue, PgValue } from './values.ts'
 
@@ -1068,7 +1068,7 @@ export function decodeTextBinaryAt(
   len: number,
   decoder: Utf8Decoder,
 ): string {
-  return decoder.decode(off === 0 && len === bytes.length ? bytes : bytes.subarray(off, off + len))
+  return utf8Text(bytes, off, len, decoder)
 }
 
 export function decodeTextBinary(bytes: Uint8Array, decoder: Utf8Decoder): string {
@@ -1087,7 +1087,7 @@ export function encodeTextBinary(value: PgParam): Uint8Array {
 // ---------------------------------------------------------------------------
 
 export function decodeByteaBinaryAt(bytes: Uint8Array, off: number, len: number): Uint8Array {
-  return bytes.slice(off, off + len)
+  return copyBytes(bytes, off, off + len)
 }
 
 export function decodeByteaBinary(bytes: Uint8Array): Uint8Array {
@@ -1096,7 +1096,7 @@ export function decodeByteaBinary(bytes: Uint8Array): Uint8Array {
 
 export function encodeByteaBinary(value: PgParam): Uint8Array {
   if (value instanceof Uint8Array) {
-    return value.slice()
+    return copyBytes(value, 0, value.length)
   }
   throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected Uint8Array for bytea binary parameter')
 }
@@ -1117,7 +1117,7 @@ export function decodeJsonbBinaryAt(
       `Invalid binary jsonb version byte: ${len === 0 ? 'empty' : String(bytes[off])}`,
     )
   }
-  return decoder.decode(bytes.subarray(off + 1, off + len))
+  return utf8Text(bytes, off + 1, len - 1, decoder)
 }
 
 export function decodeJsonbBinary(bytes: Uint8Array, decoder: Utf8Decoder): string {
@@ -1140,7 +1140,7 @@ export function encodeJsonbBinary(value: PgParam): Uint8Array {
 // ---------------------------------------------------------------------------
 
 export function createUuidScratch(): Uint8Array {
-  const buf = new Uint8Array(36)
+  const buf = Buffer.allocUnsafe(36)
   buf[8] = 45
   buf[13] = 45
   buf[18] = 45
@@ -1171,7 +1171,7 @@ export function decodeUuidBinaryAt(
     scratch36[dst + 1] = hexByteCode(b & 0xf)
     dst += 2
   }
-  return decoder.decode(scratch36)
+  return utf8Text(scratch36, 0, 36, decoder)
 }
 
 export function decodeUuidBinary(bytes: Uint8Array, decoder?: Utf8Decoder): string {
@@ -1180,7 +1180,7 @@ export function decodeUuidBinary(bytes: Uint8Array, decoder?: Utf8Decoder): stri
     0,
     bytes.length,
     createUuidScratch(),
-    decoder !== undefined ? decoder : new TextDecoder(),
+    decoder !== undefined ? decoder : createUtf8Decoder(),
   )
 }
 

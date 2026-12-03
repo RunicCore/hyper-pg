@@ -4,8 +4,8 @@
 import { Buffer } from '#buffer'
 import type { TimestamptzMode } from '../config.ts'
 import { PG_ERR_MALFORMED_VALUE, pgProtocolError } from '../errors.ts'
-import type { Utf8Decoder } from '../errors.ts'
 import { validateNoNul } from '../ident.ts'
+import { copyBytes, createUtf8Decoder, utf8Text, type Utf8Decoder } from './utf8.ts'
 import { formatTextArray, parseTextArray } from './array-lexer.ts'
 import type { PgFieldDescription } from '../wire/messages.ts'
 import {
@@ -224,7 +224,7 @@ export class TypeRegistry {
   private readonly codecs = new Map<number, TypeCodec>()
   private readonly customOids = new Set<number>()
   private readonly nameToOid = new Map<string, number>()
-  private readonly textDecoder: Utf8Decoder = new TextDecoder()
+  private readonly textDecoder: Utf8Decoder = createUtf8Decoder()
   private readonly uuidScratch: Uint8Array = createUuidScratch()
   private readonly floatScratch: Uint8Array = new Uint8Array(8)
   private readonly floatView: DataView = new DataView(this.floatScratch.buffer)
@@ -350,15 +350,13 @@ export class TypeRegistry {
         )
       }
       const slice = isCustom
-        ? buf.slice(off, off + len)
+        ? copyBytes(buf, off, off + len)
         : off === 0 && len === buf.length
           ? buf
           : buf.subarray(off, off + len)
       return fallbackCodec.decodeBinary(slice, this.textDecoder)
     }
-    const text = this.textDecoder.decode(
-      off === 0 && len === buf.length ? buf : buf.subarray(off, off + len),
-    )
+    const text = utf8Text(buf, off, len, this.textDecoder)
     return fallbackCodec !== undefined ? fallbackCodec.decodeText(text) : text
   }
 
@@ -408,7 +406,7 @@ export class TypeRegistry {
         return { format: 1, bytes: codec.encodeBinary(cur) }
       }
       if (cur instanceof Uint8Array) {
-        return { format: 1, bytes: cur.slice() }
+        return { format: 1, bytes: copyBytes(cur, 0, cur.length) }
       }
     }
 
