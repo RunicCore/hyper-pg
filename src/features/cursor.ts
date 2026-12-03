@@ -2,7 +2,11 @@
 // Zero module-level heap state; strict HyperTS & Node 24+ compatible.
 
 import { parseCommandCompleteTag } from '../client/client.ts'
-import { decodeDataRowColumns } from '../client/row-decoder.ts'
+import {
+  decodeDataRowColumns,
+  type DecodeErrorBox,
+  type DecodeRowSink,
+} from '../client/row-decoder.ts'
 import type {
   PgExclusiveSession,
   PgRow,
@@ -235,28 +239,30 @@ export class PgCursor {
 
     const rows: PgRow[] = []
     const rawRows: (readonly PgValue[])[] = []
+    const sink: DecodeRowSink = {
+      kind: 'collect',
+      rowMode: this.rowMode,
+      rows,
+      rawRows,
+    }
+    const errorBox: DecodeErrorBox = { error: undefined }
     let fetchedRows = 0
-    let decodeError: unknown = undefined
 
     while (true) {
       const msg = await this.session.readNextMessage(this.signal)
       switch (msg.kind) {
         case 'DataRow':
-          if (decodeError === undefined) {
-            try {
-              this.decodeRow(msg.columns, rows, rawRows)
-            } catch (err) {
-              decodeError = err
-            }
+          if (errorBox.error === undefined) {
+            this.decodeRow(msg.columns, sink, errorBox)
           }
           fetchedRows += 1
           break
         case 'PortalSuspended':
-          if (decodeError !== undefined) {
+          if (errorBox.error !== undefined) {
             this.closed = true
             this.exhausted = true
             await this.closePortalAndSync()
-            throw decodeError
+            throw errorBox.error
           }
           return {
             command: 'FETCH',
@@ -270,8 +276,8 @@ export class PgCursor {
           this.exhausted = true
           this.closed = true
           await this.closePortalAndSync()
-          if (decodeError !== undefined) {
-            throw decodeError
+          if (errorBox.error !== undefined) {
+            throw errorBox.error
           }
           return {
             command: parsed.command,
@@ -285,8 +291,8 @@ export class PgCursor {
           this.exhausted = true
           this.closed = true
           await this.closePortalAndSync()
-          if (decodeError !== undefined) {
-            throw decodeError
+          if (errorBox.error !== undefined) {
+            throw errorBox.error
           }
           return {
             command: '',
@@ -347,8 +353,8 @@ export class PgCursor {
 
   private decodeRow(
     columns: readonly (Uint8Array | null)[],
-    rows: PgRow[],
-    rawRows: (readonly PgValue[])[],
+    sink: DecodeRowSink,
+    errorBox: DecodeErrorBox,
   ): void {
     decodeDataRowColumns(
       columns,
@@ -356,9 +362,8 @@ export class PgCursor {
       this.fields,
       this.textFormats,
       this.columnCodecs,
-      this.rowMode,
-      rows,
-      rawRows,
+      sink,
+      errorBox,
     )
   }
 

@@ -1,6 +1,7 @@
 // Shared zero-copy DataRow decoding helpers used by PgClient and PgCursor.
 // Zero module-level heap state; strict HyperTS & Node 24+ compatible.
 
+import { assertNever } from '../errors.ts'
 import type { TypeCodec, TypeRegistry } from '../types/registry.ts'
 import type { PgValue } from '../types/values.ts'
 import { scanDataRowInPlace } from '../wire/decoder.ts'
@@ -11,7 +12,20 @@ export interface DecodeErrorBox {
   error: unknown
 }
 
-export function decodeDataRowBufferInPlace(
+export type DecodeRowSink =
+  | {
+      readonly kind: 'collect'
+      readonly rowMode: PgRowMode
+      readonly rows: PgRow[]
+      readonly rawRows: (readonly PgValue[])[]
+    }
+  | {
+      readonly kind: 'each'
+      readonly onRow: (row: readonly PgValue[]) => void
+      readonly scratch: PgValue[]
+    }
+
+function scanRowIntoTargets(
   buf: Uint8Array,
   start: number,
   end: number,
@@ -19,19 +33,11 @@ export function decodeDataRowBufferInPlace(
   fields: readonly PgFieldDescription[],
   formats: readonly PgFormatCode[],
   columnCodecs: readonly (TypeCodec | undefined)[],
-  rowMode: PgRowMode,
-  rows: PgRow[],
-  rawRows: (readonly PgValue[])[],
+  targetArr: PgValue[] | undefined,
+  rowMap: Map<string, PgValue> | undefined,
   errorBox: DecodeErrorBox,
-): void {
+): boolean {
   const colCount = fields.length
-  const wantArray = rowMode === 'array' || rowMode === 'both'
-  const wantMap = rowMode === 'map' || rowMode === 'both'
-  const decoded: PgValue[] | undefined =
-    wantArray && errorBox.error === undefined ? [] : undefined
-  const rowMap: Map<string, PgValue> | undefined =
-    wantMap && errorBox.error === undefined ? new Map<string, PgValue>() : undefined
-
   const scannedCount = scanDataRowInPlace(buf, start, end, (colIndex, cellBuf, offset, length) => {
     if (errorBox.error !== undefined || colIndex >= colCount) {
       return
@@ -54,8 +60,8 @@ export function decodeDataRowBufferInPlace(
         return
       }
     }
-    if (decoded !== undefined) {
-      decoded.push(val)
+    if (targetArr !== undefined) {
+      targetArr[colIndex] = val
     }
     if (rowMap !== undefined) {
       rowMap.set(field.name, val)
@@ -63,44 +69,33 @@ export function decodeDataRowBufferInPlace(
   })
 
   if (errorBox.error !== undefined) {
-    return
+    return false
   }
 
   for (let i = scannedCount; i < colCount; i++) {
     const field = fields[i]
     if (field === undefined) continue
-    if (decoded !== undefined) {
-      decoded.push(null)
+    if (targetArr !== undefined) {
+      targetArr[i] = null
     }
     if (rowMap !== undefined) {
       rowMap.set(field.name, null)
     }
   }
-
-  if (decoded !== undefined) {
-    rawRows.push(decoded)
-  }
-  if (rowMap !== undefined) {
-    rows.push(rowMap)
-  }
+  return true
 }
 
-export function decodeDataRowColumns(
+function decodeColumnsIntoTargets(
   columns: readonly (Uint8Array | null)[],
   registry: TypeRegistry,
   fields: readonly PgFieldDescription[],
   formats: readonly PgFormatCode[],
   columnCodecs: readonly (TypeCodec | undefined)[],
-  rowMode: PgRowMode,
-  rows: PgRow[],
-  rawRows: (readonly PgValue[])[],
-): void {
+  targetArr: PgValue[] | undefined,
+  rowMap: Map<string, PgValue> | undefined,
+  errorBox: DecodeErrorBox,
+): boolean {
   const colCount = fields.length
-  const wantArray = rowMode === 'array' || rowMode === 'both'
-  const decoded: PgValue[] | undefined = wantArray ? [] : undefined
-  const rowMap: Map<string, PgValue> | undefined =
-    rowMode === 'map' || rowMode === 'both' ? new Map<string, PgValue>() : undefined
-
   for (let i = 0; i < colCount; i++) {
     const field = fields[i]
     if (field === undefined) continue
@@ -111,20 +106,165 @@ export function decodeDataRowColumns(
     } else {
       const fmt: PgFormatCode = i < formats.length ? (formats[i] ?? 0) : field.format
       const codec = i < columnCodecs.length ? columnCodecs[i] : undefined
-      val = registry.decodeCellInPlace(field.typeOid, fmt, codec, colBytes, 0, colBytes.length)
+      try {
+        val = registry.decodeCellInPlace(field.typeOid, fmt, codec, colBytes, 0, colBytes.length)
+      } catch (err) {
+        errorBox.error = err
+        return false
+      }
     }
-    if (decoded !== undefined) {
-      decoded.push(val)
+    if (targetArr !== undefined) {
+      targetArr[i] = val
     }
     if (rowMap !== undefined) {
       rowMap.set(field.name, val)
     }
   }
+  return true
+}
 
-  if (decoded !== undefined) {
-    rawRows.push(decoded)
+export function decodeDataRowBufferInPlace(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+  registry: TypeRegistry,
+  fields: readonly PgFieldDescription[],
+  formats: readonly PgFormatCode[],
+  columnCodecs: readonly (TypeCodec | undefined)[],
+  sink: DecodeRowSink,
+  errorBox: DecodeErrorBox,
+): void {
+  if (errorBox.error !== undefined) {
+    return
   }
-  if (rowMap !== undefined) {
-    rows.push(rowMap)
+  switch (sink.kind) {
+    case 'collect': {
+      const wantArray = sink.rowMode === 'array' || sink.rowMode === 'both'
+      const wantMap = sink.rowMode === 'map' || sink.rowMode === 'both'
+      const decoded: PgValue[] | undefined = wantArray ? [] : undefined
+      const rowMap: Map<string, PgValue> | undefined = wantMap
+        ? new Map<string, PgValue>()
+        : undefined
+      if (
+        !scanRowIntoTargets(
+          buf,
+          start,
+          end,
+          registry,
+          fields,
+          formats,
+          columnCodecs,
+          decoded,
+          rowMap,
+          errorBox,
+        )
+      ) {
+        return
+      }
+      if (decoded !== undefined) {
+        sink.rawRows.push(decoded)
+      }
+      if (rowMap !== undefined) {
+        sink.rows.push(rowMap)
+      }
+      return
+    }
+    case 'each': {
+      sink.scratch.length = fields.length
+      if (
+        !scanRowIntoTargets(
+          buf,
+          start,
+          end,
+          registry,
+          fields,
+          formats,
+          columnCodecs,
+          sink.scratch,
+          undefined,
+          errorBox,
+        )
+      ) {
+        return
+      }
+      try {
+        sink.onRow(sink.scratch)
+      } catch (err) {
+        errorBox.error = err
+      }
+      return
+    }
+    default:
+      assertNever(sink)
+  }
+}
+
+export function decodeDataRowColumns(
+  columns: readonly (Uint8Array | null)[],
+  registry: TypeRegistry,
+  fields: readonly PgFieldDescription[],
+  formats: readonly PgFormatCode[],
+  columnCodecs: readonly (TypeCodec | undefined)[],
+  sink: DecodeRowSink,
+  errorBox: DecodeErrorBox,
+): void {
+  if (errorBox.error !== undefined) {
+    return
+  }
+  switch (sink.kind) {
+    case 'collect': {
+      const wantArray = sink.rowMode === 'array' || sink.rowMode === 'both'
+      const wantMap = sink.rowMode === 'map' || sink.rowMode === 'both'
+      const decoded: PgValue[] | undefined = wantArray ? [] : undefined
+      const rowMap: Map<string, PgValue> | undefined = wantMap
+        ? new Map<string, PgValue>()
+        : undefined
+      if (
+        !decodeColumnsIntoTargets(
+          columns,
+          registry,
+          fields,
+          formats,
+          columnCodecs,
+          decoded,
+          rowMap,
+          errorBox,
+        )
+      ) {
+        return
+      }
+      if (decoded !== undefined) {
+        sink.rawRows.push(decoded)
+      }
+      if (rowMap !== undefined) {
+        sink.rows.push(rowMap)
+      }
+      return
+    }
+    case 'each': {
+      sink.scratch.length = fields.length
+      if (
+        !decodeColumnsIntoTargets(
+          columns,
+          registry,
+          fields,
+          formats,
+          columnCodecs,
+          sink.scratch,
+          undefined,
+          errorBox,
+        )
+      ) {
+        return
+      }
+      try {
+        sink.onRow(sink.scratch)
+      } catch (err) {
+        errorBox.error = err
+      }
+      return
+    }
+    default:
+      assertNever(sink)
   }
 }
