@@ -122,7 +122,7 @@ export interface SqlQueryOptions {
 }
 
 export interface SqlRunResult {
-  readonly changes: number
+  changes: number
 }
 
 export interface PgSqlPipeline {
