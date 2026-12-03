@@ -789,12 +789,14 @@ class TransactionSqlTx extends TransactionSqlDb implements PgSqlTx {
   }
 }
 
-class ClientSqlDb implements PgSqlDb {
+export class PgSqlDatabase implements PgSqlDb {
   readonly dialect: 'postgres' = 'postgres'
-  private readonly client: PgClient
+  private readonly target: PgPool | PgClient
+  private readonly ownsPool: boolean
 
-  constructor(client: PgClient) {
-    this.client = client
+  constructor(target: PgPool | PgClient, ownsPool = false) {
+    this.target = target
+    this.ownsPool = ownsPool
   }
 
   async all(
@@ -802,12 +804,26 @@ class ClientSqlDb implements PgSqlDb {
     params: readonly SqlValue[],
     options?: SqlQueryOptions,
   ): Promise<SqlOutput[][]> {
-    const res = await this.client.query(
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        const res = await borrowed.client.query(
+          q.text,
+          toPgParams(params),
+          sqlOptsToQueryOptions(options),
+        )
+        return extractSqlRows(res, borrowed.client.registry)
+      } finally {
+        borrowed.release()
+      }
+    }
+    const res = await this.target.query(
       q.text,
       toPgParams(params),
       sqlOptsToQueryOptions(options),
     )
-    return extractSqlRows(res, this.client.registry)
+    return extractSqlRows(res, this.target.registry)
   }
 
   async one(
@@ -815,12 +831,26 @@ class ClientSqlDb implements PgSqlDb {
     params: readonly SqlValue[],
     options?: SqlQueryOptions,
   ): Promise<SqlOutput[] | undefined> {
-    const res = await this.client.query(
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        const res = await borrowed.client.query(
+          q.text,
+          toPgParams(params),
+          sqlOptsToQueryOptions(options),
+        )
+        return extractOneRow(q, res, borrowed.client.registry)
+      } finally {
+        borrowed.release()
+      }
+    }
+    const res = await this.target.query(
       q.text,
       toPgParams(params),
       sqlOptsToQueryOptions(options),
     )
-    return extractOneRow(q, res, this.client.registry)
+    return extractOneRow(q, res, this.target.registry)
   }
 
   async run(
@@ -828,7 +858,21 @@ class ClientSqlDb implements PgSqlDb {
     params: readonly SqlValue[],
     options?: SqlQueryOptions,
   ): Promise<SqlRunResult> {
-    const res = await this.client.query(
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        const res = await borrowed.client.query(
+          q.text,
+          toPgParams(params),
+          sqlOptsToQueryOptions(options),
+        )
+        return extractRunResult(q, res)
+      } finally {
+        borrowed.release()
+      }
+    }
+    const res = await this.target.query(
       q.text,
       toPgParams(params),
       sqlOptsToQueryOptions(options),
@@ -836,15 +880,29 @@ class ClientSqlDb implements PgSqlDb {
     return extractRunResult(q, res)
   }
 
-  transaction<T>(
+  async transaction<T>(
     body: (tx: PgSqlDb) => Promise<T>,
     options?: SqlQueryOptions,
   ): Promise<T> {
     const txOpts: TransactionOptions | undefined =
       options?.signal !== undefined ? { signal: options.signal } : undefined
-    return runTransaction(
-      this.client,
-      (tx) => body(new TransactionSqlDb(tx, this.client.registry)),
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        return await runTransaction(
+          borrowed.client,
+          (tx) => body(new TransactionSqlDb(tx, borrowed.client.registry)),
+          txOpts,
+        )
+      } finally {
+        borrowed.release()
+      }
+    }
+    const client = this.target
+    return await runTransaction(
+      client,
+      (tx) => body(new TransactionSqlDb(tx, client.registry)),
       txOpts,
     )
   }
@@ -854,7 +912,33 @@ class ClientSqlDb implements PgSqlDb {
     if (signal !== undefined && signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Transaction was canceled by AbortSignal', 0)
     }
-    const acquired = await this.client.acquireExclusiveSession()
+    if (this.target instanceof PgPool) {
+      const borrowed = await this.target.acquire(signal !== undefined ? { signal } : undefined)
+      let acquired: Awaited<ReturnType<PgClient['acquireExclusiveSession']>>
+      try {
+        acquired = await borrowed.client.acquireExclusiveSession()
+      } catch (err) {
+        borrowed.release()
+        throw err
+      }
+      try {
+        await acquired.session.query(
+          'BEGIN',
+          [],
+          signal !== undefined ? { signal } : undefined,
+        )
+      } catch (err) {
+        acquired.release()
+        borrowed.release()
+        throw err
+      }
+      const pgTx = new PgTransaction(acquired.session, () => {
+        acquired.release()
+        borrowed.release()
+      })
+      return new TransactionSqlTx(pgTx, acquired.session.registry)
+    }
+    const acquired = await this.target.acquireExclusiveSession()
     try {
       await acquired.session.query(
         'BEGIN',
@@ -870,186 +954,53 @@ class ClientSqlDb implements PgSqlDb {
   }
 
   async withConnection<T>(
-    fn: (conn: PgSqlDb) => Promise<T>,
+    fn: (conn: PgSqlDatabase) => Promise<T>,
     options?: SqlQueryOptions,
   ): Promise<T> {
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        return await fn(new PgSqlDatabase(borrowed.client, false))
+      } finally {
+        borrowed.release()
+      }
+    }
     if (options?.signal !== undefined && options.signal.aborted) {
       throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Operation was canceled by AbortSignal', 0)
     }
     return await fn(this)
   }
 
-  pipeline<T>(
+  async pipeline<T>(
     fn: (pipe: PgSqlPipeline) => Promise<T>,
     options?: SqlQueryOptions,
   ): Promise<T> {
-    return runSqlPipeline(
-      (items, opts) => this.client.pipeline(items, opts),
-      this.client.registry,
+    if (this.target instanceof PgPool) {
+      const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        return await runSqlPipeline(
+          (items, opts) => borrowed.client.pipeline(items, opts),
+          borrowed.client.registry,
+          fn,
+          options,
+        )
+      } finally {
+        borrowed.release()
+      }
+    }
+    const client = this.target
+    return await runSqlPipeline(
+      (items, opts) => client.pipeline(items, opts),
+      client.registry,
       fn,
       options,
     )
   }
 
   close(): Promise<void> {
-    return this[Symbol.asyncDispose]()
-  }
-
-  [Symbol.asyncDispose](): Promise<void> {
-    return Promise.resolve()
-  }
-}
-
-class PoolSqlDb implements PgSqlDb {
-  readonly dialect: 'postgres' = 'postgres'
-  private readonly pool: PgPool
-  private readonly ownsPool: boolean
-
-  constructor(pool: PgPool, ownsPool = false) {
-    this.pool = pool
-    this.ownsPool = ownsPool
-  }
-
-  async all(
-    q: SqlQuery,
-    params: readonly SqlValue[],
-    options?: SqlQueryOptions,
-  ): Promise<SqlOutput[][]> {
-    const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      const res = await borrowed.client.query(
-        q.text,
-        toPgParams(params),
-        sqlOptsToQueryOptions(options),
-      )
-      return extractSqlRows(res, borrowed.client.registry)
-    } finally {
-      borrowed.release()
-    }
-  }
-
-  async one(
-    q: SqlQuery,
-    params: readonly SqlValue[],
-    options?: SqlQueryOptions,
-  ): Promise<SqlOutput[] | undefined> {
-    const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      const res = await borrowed.client.query(
-        q.text,
-        toPgParams(params),
-        sqlOptsToQueryOptions(options),
-      )
-      return extractOneRow(q, res, borrowed.client.registry)
-    } finally {
-      borrowed.release()
-    }
-  }
-
-  async run(
-    q: SqlQuery,
-    params: readonly SqlValue[],
-    options?: SqlQueryOptions,
-  ): Promise<SqlRunResult> {
-    const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      const res = await borrowed.client.query(
-        q.text,
-        toPgParams(params),
-        sqlOptsToQueryOptions(options),
-      )
-      return extractRunResult(q, res)
-    } finally {
-      borrowed.release()
-    }
-  }
-
-  async transaction<T>(
-    body: (tx: PgSqlDb) => Promise<T>,
-    options?: SqlQueryOptions,
-  ): Promise<T> {
-    const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      const txOpts: TransactionOptions | undefined =
-        options?.signal !== undefined ? { signal: options.signal } : undefined
-      return await runTransaction(
-        borrowed.client,
-        (tx) => body(new TransactionSqlDb(tx, borrowed.client.registry)),
-        txOpts,
-      )
-    } finally {
-      borrowed.release()
-    }
-  }
-
-  async beginTransaction(options?: SqlQueryOptions | AbortSignal): Promise<PgSqlTx> {
-    const signal = extractSignal(options)
-    if (signal !== undefined && signal.aborted) {
-      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Transaction was canceled by AbortSignal', 0)
-    }
-    const borrowed = await this.pool.acquire(signal !== undefined ? { signal } : undefined)
-    let acquired: Awaited<ReturnType<PgClient['acquireExclusiveSession']>>
-    try {
-      acquired = await borrowed.client.acquireExclusiveSession()
-    } catch (err) {
-      borrowed.release()
-      throw err
-    }
-    try {
-      await acquired.session.query(
-        'BEGIN',
-        [],
-        signal !== undefined ? { signal } : undefined,
-      )
-    } catch (err) {
-      acquired.release()
-      borrowed.release()
-      throw err
-    }
-    const pgTx = new PgTransaction(acquired.session, () => {
-      acquired.release()
-      borrowed.release()
-    })
-    return new TransactionSqlTx(pgTx, acquired.session.registry)
-  }
-
-  async withConnection<T>(
-    fn: (conn: PgSqlDb) => Promise<T>,
-    options?: SqlQueryOptions,
-  ): Promise<T> {
-    const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      return await fn(new ClientSqlDb(borrowed.client))
-    } finally {
-      borrowed.release()
-    }
-  }
-
-  async pipeline<T>(
-    fn: (pipe: PgSqlPipeline) => Promise<T>,
-    options?: SqlQueryOptions,
-  ): Promise<T> {
-    const acquireOpts = options?.signal !== undefined ? { signal: options.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      return await runSqlPipeline(
-        (items, opts) => borrowed.client.pipeline(items, opts),
-        borrowed.client.registry,
-        fn,
-        options,
-      )
-    } finally {
-      borrowed.release()
-    }
-  }
-
-  close(): Promise<void> {
-    return this.ownsPool ? this.pool.close() : Promise.resolve()
+    return this.ownsPool && this.target instanceof PgPool ? this.target.close() : Promise.resolve()
   }
 
   [Symbol.asyncDispose](): Promise<void> {
@@ -1072,19 +1023,19 @@ function assertSqlDbConfig(int8AsNumber: boolean, timestamptzMode: string): void
   }
 }
 
-export function createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDb {
+export function createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDatabase {
   if (target instanceof PgPool) {
     assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
-    return new PoolSqlDb(target, false)
+    return new PgSqlDatabase(target, false)
   }
   if (target instanceof PgClient) {
     assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
-    return new ClientSqlDb(target)
+    return new PgSqlDatabase(target, false)
   }
   assertSqlDbConfig(target.int8AsNumber === true, target.timestamptzMode ?? 'date')
   const pool = new PgPool(target)
   assertSqlDbConfig(pool.config.int8AsNumber, pool.config.timestamptzMode)
-  return new PoolSqlDb(pool, true)
+  return new PgSqlDatabase(pool, true)
 }
 
 // ---------------------------------------------------------------------------
