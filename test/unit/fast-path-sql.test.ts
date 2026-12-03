@@ -232,6 +232,7 @@ interface MockServer {
   readonly executedSql: string[]
   readonly syncCount: () => number
   readonly terminateCount: () => number
+  readonly terminated: Promise<void>
   close(): Promise<void>
 }
 
@@ -243,6 +244,10 @@ async function startMockSqlServer(opts?: {
   const executedSql: string[] = []
   let syncs = 0
   let terminates = 0
+  let resolveTerminated: (() => void) | undefined = undefined
+  const terminated = new Promise<void>((resolve) => {
+    resolveTerminated = resolve
+  })
 
   const server: Server = createServer((sock) => {
     sockets.add(sock)
@@ -254,6 +259,8 @@ async function startMockSqlServer(opts?: {
     let boundStmt = ''
     let boundResultFormats: number[] = []
     let inError = false
+    let delayingExecute = false
+    let deferredSync = false
 
     sock.on('data', (chunk) => {
       reader.push(chunk)
@@ -268,9 +275,18 @@ async function startMockSqlServer(opts?: {
         if (msg.tag === 'S') {
           syncs += 1
           inError = false
-          sock.write(msgReadyForQuery(txStatus))
+          if (delayingExecute) {
+            deferredSync = true
+          } else {
+            sock.write(msgReadyForQuery(txStatus))
+          }
         } else if (msg.tag === 'X') {
           terminates += 1
+          if (resolveTerminated !== undefined) {
+            const fn = resolveTerminated
+            resolveTerminated = undefined
+            fn()
+          }
           sock.end()
         } else if (msg.tag === 'Q') {
           const sql = readCStringAt(msg.payload, 0).value
@@ -429,7 +445,15 @@ async function startMockSqlServer(opts?: {
           }
 
           if (opts?.delaySelectMs !== undefined && opts.delaySelectMs > 0 && sql.startsWith('SELECT')) {
-            setTimeout(respond, opts.delaySelectMs)
+            delayingExecute = true
+            setTimeout(() => {
+              delayingExecute = false
+              respond()
+              if (deferredSync) {
+                deferredSync = false
+                sock.write(msgReadyForQuery(txStatus))
+              }
+            }, opts.delaySelectMs)
           } else {
             respond()
           }
@@ -461,6 +485,7 @@ async function startMockSqlServer(opts?: {
     executedSql,
     syncCount: () => syncs,
     terminateCount: () => terminates,
+    terminated,
     close(): Promise<void> {
       for (const s of sockets) {
         s.destroy()
@@ -519,6 +544,7 @@ describe('PgClient zero-alloc fast path & drain safety', () => {
 
       await closePromise
       assert.equal(client.isClosed, true)
+      await srv.terminated
       assert.equal(srv.terminateCount(), 1)
     } finally {
       await srv.close()
