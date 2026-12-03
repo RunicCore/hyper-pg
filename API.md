@@ -1,6 +1,6 @@
 # hyper-pg API Reference
 
-Complete public API reference for `hyper-pg` core (`hyper-pg`) and optional subpaths (`hyper-pg/realms`, `hyper-pg/di`, `hyper-pg/schema`).
+Complete public API reference for `hyper-pg` core (`hyper-pg`), the official SQL adapter (`hyper-pg/sql`), and optional subpaths (`hyper-pg/realms`, `hyper-pg/di`, `hyper-pg/schema`).
 
 ## Table of Contents
 
@@ -12,7 +12,7 @@ Complete public API reference for `hyper-pg` core (`hyper-pg`) and optional subp
 6. [COPY Streams (`copyIn`, `copyOut`)](#6-copy-streams-copyin-copyout)
 7. [Dedicated LISTEN / NOTIFY (`PgListener`)](#7-dedicated-listen--notify-pglistener)
 8. [Type System, OIDs & Typed Parameters](#8-type-system-oids--typed-parameters)
-9. [Native SQL Driver Seam (`PgSqlDriver`)](#9-native-sql-driver-seam-pgsqldriver)
+9. [Official SQL Adapter (`hyper-pg/sql`) & Driver Seam](#9-official-sql-adapter-hyper-pgsql--driver-seam)
 10. [Optional Subpath: `hyper-pg/realms`](#10-optional-subpath-hyper-pgrealms)
 11. [Optional Subpath: `hyper-pg/di`](#11-optional-subpath-hyper-pgdi)
 12. [Optional Subpath: `hyper-pg/schema`](#12-optional-subpath-hyper-pgschema)
@@ -298,9 +298,58 @@ await pool.query(
 )
 ```
 
-## 9. Native SQL Driver Seam (`PgSqlDriver`)
+## 9. Official SQL Adapter (`hyper-pg/sql`) & Driver Seam
 
-Exported from `hyper-pg`: `createPgSqlDriver`, `createHyperSqlCompatClient`, and types `PgSqlDriver`, `PgSqlExecResult`, `HyperSqlCompatClient`, `HyperSqlCompatQueryConfig`, `HyperSqlCompatQueryResult`.
+### Official Strict-Mode Adapter (`hyper-pg/sql`)
+
+Exported from `hyper-pg/sql`: `createPgSqlDb`, and types `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`, `SqlQuery` (`Query`), `SqlQueryOptions`, `SqlValue`, `SqlOutput`, `SqlRunResult`.
+
+`createPgSqlDb(target: PgPool | PgClient): PgSqlDb` structurally matches `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`. It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date'` (`Date`) (throwing `PgConnectionError (1006)` otherwise), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval`, arrays) to `string`.
+
+```ts
+import { PgPool } from 'hyper-pg'
+import { createPgSqlDb } from 'hyper-pg/sql'
+
+const pool = new PgPool({ url: 'postgres://postgres@127.0.0.1:5432/app' })
+const db = createPgSqlDb(pool)
+
+const qUser = { name: 'get_user', text: 'SELECT id, email FROM users WHERE id = $1', writes: false }
+const qUpdate = { name: 'touch_user', text: 'UPDATE users SET active = true WHERE id = $1', writes: true }
+
+// Single queries
+const rows = await db.all(qUser, [1n])
+const maybeUser = await db.one(qUser, [1n]) // throws PgSchemaError (6003) if > 1 row
+const { changes } = await db.run(qUpdate, [1n]) // throws PgProtocolError (2005) if rowCount === null
+
+// Scoped transaction (with nested savepoints)
+await db.transaction(async (tx) => {
+  await tx.run(qUpdate, [1n])
+})
+
+// Manual transaction handle (auto-rolls back on scope exit if uncommitted)
+await using tx = await db.beginTransaction()
+await tx.run(qUpdate, [1n])
+await tx.commit()
+
+// Pin ONE pooled connection across multiple sequential queries
+await db.withConnection(async (conn) => {
+  const u = await conn.one(qUser, [1n])
+  if (u !== undefined) {
+    await conn.run(qUpdate, [1n])
+  }
+})
+
+// Wire-pipelined batch in a single network RTT
+const [users, updated] = await db.pipeline(async (pipe) => {
+  const p1 = pipe.all(qUser, [1n])
+  const p2 = pipe.run(qUpdate, [1n])
+  return Promise.all([p1, p2])
+})
+```
+
+### Native SQL Driver Seam (`PgSqlDriver`)
+
+Exported from `hyper-pg` and `hyper-pg/sql`: `createPgSqlDriver`, `createHyperSqlCompatClient`, and types `PgSqlDriver`, `PgSqlExecResult`, `HyperSqlCompatClient`, `HyperSqlCompatQueryConfig`, `HyperSqlCompatQueryResult`.
 
 ```ts
 import { PgPool, createHyperSqlCompatClient, createPgSqlDriver } from 'hyper-pg'

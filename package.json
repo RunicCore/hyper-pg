@@ -16,6 +16,11 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./sql": {
+      "native": "./src/sql-driver.ts",
+      "types": "./dist/sql-driver.d.ts",
+      "default": "./dist/sql-driver.js"
+    },
     "./realms": {
       "native": "./src/realms.ts",
       "default": "./src/realms.ts"

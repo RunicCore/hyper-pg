@@ -260,6 +260,10 @@ export class TypeRegistry {
     return this.codecs.get(oid)
   }
 
+  hasCustomCodec(oid: number): boolean {
+    return this.customOids.has(oid)
+  }
+
   hasBinaryDecoder(oid: number): boolean {
     const codec = this.codecs.get(oid)
     return codec !== undefined && codec.decodeBinary !== undefined
