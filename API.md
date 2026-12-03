@@ -304,7 +304,7 @@ await pool.query(
 
 Exported from `hyper-pg/sql`: `createPgSqlDb`, and types `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`, `SqlQuery` (`Query`), `SqlQueryOptions`, `SqlValue`, `SqlOutput`, `SqlRunResult`.
 
-`createPgSqlDb(target: PgPool | PgClient): PgSqlDb` structurally matches `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`. It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date'` (`Date`) (throwing `PgConnectionError (1006)` otherwise), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval`, arrays) to `string`.
+`createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDb` structurally matches `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`. It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date'` (`Date`) (throwing `PgConnectionError (1006)` otherwise), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval`, arrays) to `string`. Passing a `PgPoolConfig` creates an owned `PgPool` (safe directly inside `realmLocal(() => createPgSqlDb(config))`) that closes when `db.close()` or `db[Symbol.asyncDispose]()` is called.
 
 ```ts
 import { PgPool } from 'hyper-pg'

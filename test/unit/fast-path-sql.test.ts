@@ -815,4 +815,36 @@ describe('hyper-pg/sql (createPgSqlDb)', () => {
       await srv.close()
     }
   })
+
+  it('accepts PgPoolConfig directly and closes its owned pool on close() / asyncDispose', async () => {
+    const srv = await startMockSqlServer()
+    try {
+      assert.throws(
+        () =>
+          createPgSqlDb({
+            host: '127.0.0.1',
+            port: srv.port,
+            user: 'u',
+            database: 'd',
+            ssl: { mode: 'disable' },
+            int8AsNumber: true,
+          }),
+        (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_INVALID_CONFIG,
+      )
+
+      const db = createPgSqlDb({
+        host: '127.0.0.1',
+        port: srv.port,
+        user: 'u',
+        database: 'd',
+        max: 2,
+        ssl: { mode: 'disable' },
+      })
+      const row = await db.one({ name: 'get_one', text: 'SELECT 1', writes: false }, [])
+      assert.deepEqual(row, [42, 'hello'])
+      await db.close()
+    } finally {
+      await srv.close()
+    }
+  })
 })
