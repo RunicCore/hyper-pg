@@ -2,15 +2,30 @@ import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { describe, it } from 'node:test'
 import { flushCursorToBuffer } from '../../src/client/client.ts'
-import { parseDiagnosticFields } from '../../src/errors.ts'
+import {
+  decodeDataRowBufferInPlace,
+  type DecodeErrorBox,
+  type DecodeRowSink,
+} from '../../src/client/row-decoder.ts'
+import {
+  PG_ERR_INT8_OVERFLOW,
+  PG_ERR_INVALID_MESSAGE,
+  PgProtocolError,
+  parseDiagnosticFields,
+} from '../../src/errors.ts'
 import { parseTextArray, parseTextArrayBytes } from '../../src/types/array-lexer.ts'
-import { decodeJsonbBinaryAt, decodeTextBinaryAt } from '../../src/types/binary.ts'
-import { OID_JSONB, OID_TEXT, OID_TEXT_ARRAY } from '../../src/types/oids.ts'
+import {
+  decodeJsonbBinaryAt,
+  decodeTextBinaryAt,
+  encodeInt8Binary,
+} from '../../src/types/binary.ts'
+import { OID_INT8, OID_JSONB, OID_TEXT, OID_TEXT_ARRAY } from '../../src/types/oids.ts'
 import { TypeRegistry } from '../../src/types/registry.ts'
 import { encodeIntervalText } from '../../src/types/text.ts'
 import { createUtf8Decoder, utf8Text } from '../../src/types/utf8.ts'
 import { WireDecoder } from '../../src/wire/decoder.ts'
 import { WireWriteCursor, concatChunks } from '../../src/wire/encoder.ts'
+import type { PgFieldDescription, PgFormatCode } from '../../src/wire/messages.ts'
 
 function writeI32(buf: Uint8Array, off: number, val: number): void {
   buf[off] = (val >>> 24) & 0xff
@@ -262,6 +277,140 @@ describe('encodeIntervalText safe-integer and BigInt paths', () => {
     assert.equal(
       encodeIntervalText({ months: 0, days: 0, microseconds: -10_000_000_000_000_001n }),
       '-2777777:46:40.000001',
+    )
+  })
+})
+
+describe('decodeDataRowBufferInPlace framing-vs-decode boundary', () => {
+  it('still validates later DataRow framing after a decode or callback error for both collect and each sinks', () => {
+    const reg = new TypeRegistry({ int8AsNumber: true })
+    const fields: readonly PgFieldDescription[] = [
+      {
+        name: 'id',
+        tableOid: 0,
+        columnAttr: 1,
+        typeOid: OID_INT8,
+        typeSize: 8,
+        typeModifier: -1,
+        format: 1,
+      },
+    ]
+    const formats: readonly PgFormatCode[] = [1]
+    const codecs = reg.resolveColumnCodecs(fields)
+
+    const makeSingleColPayload = (bytes: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(2 + 4 + bytes.length)
+      writeI16(out, 0, 1)
+      writeI32(out, 2, bytes.length)
+      out.set(bytes, 6)
+      return out
+    }
+    const overflowPayload = makeSingleColPayload(encodeInt8Binary(9007199254740993n))
+    const validPayload = makeSingleColPayload(encodeInt8Binary(42n))
+    const corruptPayload = new Uint8Array(6)
+    writeI16(corruptPayload, 0, 1)
+    writeI32(corruptPayload, 2, 9999)
+
+    const isInvalidMessage = (err: unknown): boolean =>
+      err instanceof PgProtocolError && err.code === PG_ERR_INVALID_MESSAGE
+
+    // collect sink: int8 overflow captured, valid next row skipped, corrupt next row throws 2001
+    const collectSink: DecodeRowSink = { kind: 'collect', rowMode: 'both', rows: [], rawRows: [] }
+    const collectErr: DecodeErrorBox = { error: undefined }
+    decodeDataRowBufferInPlace(
+      overflowPayload,
+      0,
+      overflowPayload.length,
+      reg,
+      fields,
+      formats,
+      codecs,
+      collectSink,
+      collectErr,
+    )
+    assert.ok(
+      collectErr.error instanceof PgProtocolError &&
+        collectErr.error.code === PG_ERR_INT8_OVERFLOW,
+    )
+    decodeDataRowBufferInPlace(
+      validPayload,
+      0,
+      validPayload.length,
+      reg,
+      fields,
+      formats,
+      codecs,
+      collectSink,
+      collectErr,
+    )
+    assert.equal(collectSink.rows.length, 0)
+    assert.equal(collectSink.rawRows.length, 0)
+    assert.throws(
+      () =>
+        decodeDataRowBufferInPlace(
+          corruptPayload,
+          0,
+          corruptPayload.length,
+          reg,
+          fields,
+          formats,
+          codecs,
+          collectSink,
+          collectErr,
+        ),
+      isInvalidMessage,
+    )
+
+    // each sink: callback throw captured, valid next row skipped, corrupt next row throws 2001
+    let eachCalls = 0
+    const eachSink: DecodeRowSink = {
+      kind: 'each',
+      scratch: [],
+      onRow: (): void => {
+        eachCalls += 1
+        throw new Error('user callback failed')
+      },
+    }
+    const eachErr: DecodeErrorBox = { error: undefined }
+    decodeDataRowBufferInPlace(
+      validPayload,
+      0,
+      validPayload.length,
+      reg,
+      fields,
+      formats,
+      codecs,
+      eachSink,
+      eachErr,
+    )
+    assert.equal(eachCalls, 1)
+    assert.ok(eachErr.error instanceof Error && eachErr.error.message === 'user callback failed')
+    decodeDataRowBufferInPlace(
+      validPayload,
+      0,
+      validPayload.length,
+      reg,
+      fields,
+      formats,
+      codecs,
+      eachSink,
+      eachErr,
+    )
+    assert.equal(eachCalls, 1)
+    assert.throws(
+      () =>
+        decodeDataRowBufferInPlace(
+          corruptPayload,
+          0,
+          corruptPayload.length,
+          reg,
+          fields,
+          formats,
+          codecs,
+          eachSink,
+          eachErr,
+        ),
+      isInvalidMessage,
     )
   })
 })
