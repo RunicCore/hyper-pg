@@ -302,9 +302,9 @@ await pool.query(
 
 ### Official Strict-Mode Adapter (`hyper-pg/sql`)
 
-Exported from `hyper-pg/sql`: `createPgSqlDb`, and types `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`, `SqlQuery` (`Query`), `SqlQueryOptions`, `SqlValue`, `SqlOutput`, `SqlRunResult`.
+Exported from `hyper-pg/sql`: `createPgSqlDb`, `PgSqlDatabase`, and types `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`, `SqlQuery` (`Query`), `SqlQueryOptions`, `SqlValue`, `SqlOutput`, `SqlRunResult`.
 
-`createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDb` structurally matches `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`. It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date'` (`Date`) (throwing `PgConnectionError (1006)` otherwise), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval`, arrays) to `string`. Passing a `PgPoolConfig` creates an owned `PgPool` (safe directly inside `realmLocal(() => createPgSqlDb(config))`) that closes when `db.close()` or `db[Symbol.asyncDispose]()` is called.
+`createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDatabase` returns a concrete `PgSqlDatabase` implementing `PgSqlDb` (structurally matching `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`, and allowing generic `withConnection<T>`, `pipeline<T>`, and `transaction<T>` calls directly in strict HyperTS). It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date'` (`Date`) (throwing `PgConnectionError (1006)` otherwise), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval`, arrays) to `string`. Passing a `PgPoolConfig` creates an owned `PgPool` (safe directly inside `realmLocal(() => createPgSqlDb(config))`) that closes when `db.close()` or `db[Symbol.asyncDispose]()` is called.
 
 ```ts
 import { PgPool } from 'hyper-pg'
