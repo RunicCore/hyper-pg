@@ -660,12 +660,12 @@ export function encodeIntervalText(value: PgParam): string {
   if (value.microseconds !== 0n || parts.length === 0) {
     const neg = value.microseconds < 0n
     const abs = neg ? -value.microseconds : value.microseconds
-    const hours = abs / US_PER_HOUR
-    const remH = abs % US_PER_HOUR
-    const mins = Number(remH / US_PER_MINUTE)
-    const remM = remH % US_PER_MINUTE
-    const secs = Number(remM / US_PER_SECOND)
-    const frac = Number(remM % US_PER_SECOND)
+    const hours = abs / 3_600_000_000n
+    const remH = abs % 3_600_000_000n
+    const mins = Number(remH / 60_000_000n)
+    const remM = remH % 60_000_000n
+    const secs = Number(remM / 1_000_000n)
+    const frac = Number(remM % 1_000_000n)
     const hStr = hours < 10n ? `0${hours.toString()}` : hours.toString()
     let timeStr = `${neg ? '-' : ''}${hStr}:${pad2Int(mins)}:${pad2Int(secs)}`
     if (frac !== 0) {

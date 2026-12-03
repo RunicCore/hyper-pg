@@ -329,7 +329,7 @@ function pgValueToJsonCompatible(value: PgValue): unknown {
   if (isPgInterval(value)) {
     return encodeIntervalText(value)
   }
-  return String(value)
+  return null
 }
 
 function normalizeCell(value: PgValue): SqlOutput {
