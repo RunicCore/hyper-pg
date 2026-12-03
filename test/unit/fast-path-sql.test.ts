@@ -5,15 +5,18 @@ import { PgClient } from '../../src/client/client.ts'
 import {
   PG_ERR_CLOSED,
   PG_ERR_INVALID_CONFIG,
+  PG_ERR_QUERY_CANCELED,
   PG_ERR_SCHEMA_ROW_COUNT,
   PG_ERR_UNEXPECTED_STATE,
   PgConnectionError,
   PgDatabaseError,
   PgProtocolError,
   PgSchemaError,
+  PgTimeoutError,
 } from '../../src/errors.ts'
 import { PgPool } from '../../src/pool/pool.ts'
-import { createPgSqlDb, type SqlQuery } from '../../src/sql-driver.ts'
+import { createPgSqlDb, type SqlOutput, type SqlQuery } from '../../src/sql-driver.ts'
+import type { PgValue } from '../../src/types/values.ts'
 import {
   OID_BOOL,
   OID_BYTEA,
@@ -238,12 +241,16 @@ interface MockServer {
 
 async function startMockSqlServer(opts?: {
   readonly delaySelectMs?: number | undefined
+  readonly delayReleaseMs?: number | undefined
+  readonly failReleaseOnce?: boolean | undefined
   readonly onExecute?: (() => void) | undefined
+  readonly onRelease?: (() => void) | undefined
 }): Promise<MockServer> {
   const sockets = new Set<Socket>()
   const executedSql: string[] = []
   let syncs = 0
   let terminates = 0
+  let failReleaseRemaining = opts?.failReleaseOnce === true
   let resolveTerminated: (() => void) | undefined = undefined
   const terminated = new Promise<void>((resolve) => {
     resolveTerminated = resolve
@@ -381,6 +388,9 @@ async function startMockSqlServer(opts?: {
           if (opts?.onExecute !== undefined) {
             opts.onExecute()
           }
+          if (sql.startsWith('RELEASE') && opts?.onRelease !== undefined) {
+            opts.onRelease()
+          }
           const respond = (): void => {
             if (sql.startsWith('BEGIN')) {
               txStatus = 'T'
@@ -391,6 +401,9 @@ async function startMockSqlServer(opts?: {
             } else if (sql === 'ROLLBACK') {
               txStatus = 'I'
               sock.write(msgCommandComplete('ROLLBACK'))
+            } else if (sql.startsWith('RELEASE') && failReleaseRemaining) {
+              failReleaseRemaining = false
+              sock.write(msgError('3B001', 'forced savepoint release failure'))
             } else if (
               sql.startsWith('SAVEPOINT') ||
               sql.startsWith('RELEASE') ||
@@ -444,7 +457,15 @@ async function startMockSqlServer(opts?: {
             }
           }
 
-          if (opts?.delaySelectMs !== undefined && opts.delaySelectMs > 0 && sql.startsWith('SELECT')) {
+          const delayMs =
+            sql.startsWith('SELECT') && opts?.delaySelectMs !== undefined && opts.delaySelectMs > 0
+              ? opts.delaySelectMs
+              : sql.startsWith('RELEASE') &&
+                  opts?.delayReleaseMs !== undefined &&
+                  opts.delayReleaseMs > 0
+                ? opts.delayReleaseMs
+                : 0
+          if (delayMs > 0) {
             delayingExecute = true
             setTimeout(() => {
               delayingExecute = false
@@ -453,7 +474,7 @@ async function startMockSqlServer(opts?: {
                 deferredSync = false
                 sock.write(msgReadyForQuery(txStatus))
               }
-            }, opts.delaySelectMs)
+            }, delayMs)
           } else {
             respond()
           }
@@ -844,6 +865,300 @@ describe('hyper-pg/sql (createPgSqlDb)', () => {
       assert.deepEqual(row, [42, 'hello'])
       await db.close()
     } finally {
+      await srv.close()
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 3. Wave 3 Pillar D: SavepointSqlTx 3-state machine, pipeline per-query signal, forEachRow
+// ---------------------------------------------------------------------------
+
+describe('SavepointSqlTx 3-state machine', () => {
+  it('rejects queries and concurrent commit/rollback/dispose with PG_ERR_UNEXPECTED_STATE while committing', async () => {
+    let notifyRelease: (() => void) | undefined = undefined
+    const releaseSeen = new Promise<void>((resolve) => {
+      notifyRelease = resolve
+    })
+    const srv = await startMockSqlServer({
+      delayReleaseMs: 35,
+      onRelease: () => {
+        if (notifyRelease !== undefined) {
+          const fn = notifyRelease
+          notifyRelease = undefined
+          fn()
+        }
+      },
+    })
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+    const qSelect: SqlQuery = { name: 'get_one', text: 'SELECT 1', writes: false }
+    const qUpdate: SqlQuery = { name: 'upd', text: 'UPDATE items SET x = 1', writes: true }
+
+    try {
+      const db = createPgSqlDb(client)
+      const tx = await db.beginTransaction()
+      const sp = await tx.beginTransaction()
+
+      const commitPromise = sp.commit()
+      await releaseSeen
+
+      // While committing: all/one/run and concurrent commit/rollback/dispose reject with PG_ERR_UNEXPECTED_STATE
+      await assert.rejects(
+        () => sp.all(qSelect, []),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_UNEXPECTED_STATE,
+      )
+      await assert.rejects(
+        () => sp.one(qSelect, []),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_UNEXPECTED_STATE,
+      )
+      await assert.rejects(
+        () => sp.run(qUpdate, []),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_UNEXPECTED_STATE,
+      )
+      await assert.rejects(
+        () => sp.commit(),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_UNEXPECTED_STATE,
+      )
+      await assert.rejects(
+        () => sp.rollback(),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_UNEXPECTED_STATE,
+      )
+      await assert.rejects(
+        () => sp[Symbol.asyncDispose](),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_UNEXPECTED_STATE,
+      )
+
+      await commitPromise
+
+      // After commit succeeds -> closed (PG_ERR_CLOSED for queries/commit, idempotent rollback/dispose)
+      await assert.rejects(
+        () => sp.all(qSelect, []),
+        (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_CLOSED,
+      )
+      await assert.rejects(
+        () => sp.commit(),
+        (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_CLOSED,
+      )
+      await sp.rollback()
+      await sp[Symbol.asyncDispose]()
+      await tx.commit()
+    } finally {
+      await client.close()
+      await srv.close()
+    }
+  })
+
+  it('restores active state when RELEASE SAVEPOINT fails so subsequent rollback/dispose rolls back cleanly', async () => {
+    const srv = await startMockSqlServer({ failReleaseOnce: true })
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+
+    try {
+      const db = createPgSqlDb(client)
+      const tx = await db.beginTransaction()
+      const sp = await tx.beginTransaction()
+
+      await assert.rejects(
+        () => sp.commit(),
+        (err: unknown) => err instanceof PgDatabaseError && err.sqlState === '3B001',
+      )
+
+      const rollbacksBefore = srv.executedSql.filter((s) => s.startsWith('ROLLBACK TO SAVEPOINT')).length
+      await sp.rollback()
+      const rollbacksAfter = srv.executedSql.filter((s) => s.startsWith('ROLLBACK TO SAVEPOINT')).length
+      assert.equal(rollbacksAfter, rollbacksBefore + 1)
+
+      await tx.commit()
+    } finally {
+      await client.close()
+      await srv.close()
+    }
+  })
+})
+
+describe('SqlPipelineRunner per-query AbortSignal', () => {
+  it('combines per-query signal with pipeline signal and aborts in-flight batch', async () => {
+    let notifyExec: (() => void) | undefined = undefined
+    const execSeen = new Promise<void>((resolve) => {
+      notifyExec = resolve
+    })
+    const srv = await startMockSqlServer({
+      delaySelectMs: 80,
+      onExecute: () => {
+        if (notifyExec !== undefined) {
+          const fn = notifyExec
+          notifyExec = undefined
+          fn()
+        }
+      },
+    })
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+      cancelGraceMs: 20,
+    })
+    const qSelect: SqlQuery = { name: 'get_one', text: 'SELECT 1', writes: false }
+
+    try {
+      const db = createPgSqlDb(client)
+      const pipeAc = new AbortController()
+      const queryAc = new AbortController()
+
+      await assert.rejects(
+        () =>
+          db.pipeline(
+            async (pipe) => {
+              const p1 = pipe.all(qSelect, [], { signal: queryAc.signal })
+              const p2 = pipe.one(qSelect, [])
+              await execSeen
+              queryAc.abort()
+              return Promise.all([p1, p2])
+            },
+            { signal: pipeAc.signal },
+          ),
+        (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
+      )
+    } finally {
+      await client.close()
+      await srv.close()
+    }
+  })
+})
+
+describe('forEachRow synchronous streaming', () => {
+  it('streams rows with a reused scratch array on PgClient (cache miss & hit) and PgSqlDatabase', async () => {
+    const srv = await startMockSqlServer()
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+    })
+
+    try {
+      // Cache miss (text format)
+      const missRows: (readonly PgValue[])[] = []
+      const missRefs: (readonly PgValue[])[] = []
+      await client.forEachRow('SELECT_TWO', [], (row) => {
+        missRefs.push(row)
+        missRows.push([...row])
+      })
+      assert.deepEqual(missRows, [
+        [1, 'a'],
+        [2, 'b'],
+      ])
+      assert.equal(missRefs.length, 2)
+      assert.equal(missRefs[0], missRefs[1])
+
+      // Cache hit (binary format)
+      const hitRows: (readonly PgValue[])[] = []
+      const hitRefs: (readonly PgValue[])[] = []
+      await client.forEachRow('SELECT_TWO', [], (row) => {
+        hitRefs.push(row)
+        hitRows.push([...row])
+      })
+      assert.deepEqual(hitRows, [
+        [1, 'a'],
+        [2, 'b'],
+      ])
+      assert.equal(hitRefs.length, 2)
+      assert.equal(hitRefs[0], hitRefs[1])
+
+      // PgSqlDatabase.forEachRow with compound column normalization
+      const db = createPgSqlDb(client)
+      const qCompound: SqlQuery = { name: 'compound', text: 'SELECT_COMPOUND', writes: false }
+      const sqlRows: (readonly SqlOutput[])[] = []
+      await db.forEachRow(qCompound, [], (row) => {
+        sqlRows.push([...row])
+      })
+      assert.equal(sqlRows.length, 1)
+      assert.equal(typeof sqlRows[0]?.[0], 'string')
+      assert.equal(sqlRows[0]?.[1], '[10,20,30]')
+    } finally {
+      await client.close()
+      await srv.close()
+    }
+  })
+
+  it('catches onRow exception, stops further callbacks, drains to ReadyForQuery, and keeps connection reusable', async () => {
+    const srv = await startMockSqlServer()
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+
+    try {
+      let callCount = 0
+      const boom = new Error('onRow failure')
+      await assert.rejects(
+        () =>
+          client.forEachRow('SELECT_TWO', [], () => {
+            callCount += 1
+            throw boom
+          }),
+        (err: unknown) => err === boom,
+      )
+      assert.equal(callCount, 1)
+      assert.equal(client.txStatus, 'I')
+
+      // Connection remains synchronized and reusable after error drain
+      const after = await client.query('SELECT 1', [], { rowMode: 'array' })
+      assert.deepEqual(after.rawRows, [[42, 'hello']])
+    } finally {
+      await client.close()
+      await srv.close()
+    }
+  })
+
+  it('queues re-entrant queries issued inside onRow in FIFO order without corrupting active decoding', async () => {
+    const srv = await startMockSqlServer()
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+
+    try {
+      const events: string[] = []
+      const reentrant: Promise<void>[] = []
+
+      await client.forEachRow('SELECT_TWO', [], (row) => {
+        const id = row[0]
+        const label = row[1]
+        events.push(`row:${String(id)}:${String(label)}`)
+        if (id === 1) {
+          reentrant.push(
+            client.query('SELECT 1', [], { rowMode: 'array' }).then((res) => {
+              events.push(`reentrant:${String(res.rawRows[0]?.[0])}:${String(res.rawRows[0]?.[1])}`)
+            }),
+          )
+        }
+      })
+      events.push('forEachRow:done')
+
+      assert.equal(reentrant.length, 1)
+      await reentrant[0]
+      assert.deepEqual(events, [
+        'row:1:a',
+        'row:2:b',
+        'forEachRow:done',
+        'reentrant:42:hello',
+      ])
+    } finally {
+      await client.close()
       await srv.close()
     }
   })

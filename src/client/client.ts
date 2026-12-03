@@ -36,7 +36,7 @@ import {
 import { OID_TEXT_ARRAY } from '../types/oids.ts'
 import { TypeRegistry, type TypeCodec } from '../types/registry.ts'
 import { pgArray, type PgParam, type PgValue } from '../types/values.ts'
-import { WireDecoder } from '../wire/decoder.ts'
+import { WireDecoder, scanDataRowInPlace } from '../wire/decoder.ts'
 import { WireWriteCursor, concatChunks } from '../wire/encoder.ts'
 import type {
   BackendMessage,
@@ -150,6 +150,49 @@ export function parseCommandCompleteTag(
   const firstSpace = tag.indexOf(' ')
   const command = firstSpace === -1 ? tag : tag.slice(0, firstSpace)
   return { command, rowCount: parsedCount }
+}
+
+export interface FlushWriteCursorTarget {
+  readonly writableLength: number
+}
+
+export function flushCursorToBuffer(
+  cursor: WireWriteCursor,
+  target: FlushWriteCursorTarget,
+  writeFn: (bytes: Uint8Array) => Promise<void> | undefined,
+  replaceCursor: (next: WireWriteCursor) => void,
+  copy = false,
+): Promise<void> | undefined {
+  const bytes = copy ? cursor.toUint8Array() : cursor.view()
+  let pending: Promise<void> | undefined
+  try {
+    pending = writeFn(bytes)
+  } catch (err) {
+    if (!copy && target.writableLength > 0) {
+      replaceCursor(new WireWriteCursor())
+    } else {
+      cursor.reset()
+      cursor.shrinkIfOversized()
+    }
+    throw err
+  }
+  if (!copy && target.writableLength > 0) {
+    replaceCursor(new WireWriteCursor())
+    return pending
+  }
+  if (pending === undefined) {
+    cursor.reset()
+    cursor.shrinkIfOversized()
+    return undefined
+  }
+  return pending.finally(() => {
+    if (!copy && target.writableLength > 0) {
+      replaceCursor(new WireWriteCursor())
+    } else {
+      cursor.reset()
+      cursor.shrinkIfOversized()
+    }
+  })
 }
 
 function toPgError(err: unknown, fallbackCode: number, fallbackPrefix: string): PgError {
@@ -291,7 +334,7 @@ export class PgClient {
   readonly registry: TypeRegistry
 
   private readonly decoder: WireDecoder
-  private readonly writeCursor = new WireWriteCursor()
+  private writeCursor = new WireWriteCursor()
   private readonly preparedCache: PreparedStatementCache
   private readonly _parameterStatuses = new Map<string, string>()
   private readonly noticeListeners = new Set<NoticeListener>()
@@ -702,6 +745,42 @@ export class PgClient {
       return this.runCanceledQuery(fastTicket, sql, params ?? [], opts)
     }
     return this.runQueuedQuery(sql, params ?? [], opts)
+  }
+
+  /**
+   * Executes a query and invokes `onRow` synchronously for each decoded row without
+   * allocating a `PgValue[][]` result array.
+   *
+   * The `row` array passed to `onRow` is reused across rows within this query and
+   * must not be retained after `onRow` returns. `onRow` is never awaited.
+   *
+   * If `onRow` throws, further `onRow` calls are skipped while remaining backend
+   * messages drain through `ReadyForQuery`, and the returned promise rejects with
+   * the first error while keeping the connection synchronized and reusable.
+   * Queries issued inside `onRow` queue in FIFO order behind this query.
+   */
+  forEachRow(
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ): Promise<void> {
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      return Promise.reject(
+        pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Query was canceled by AbortSignal', 0),
+      )
+    }
+    if (this.closed || this.closing) {
+      return Promise.reject(pgConnectionError(PG_ERR_CLOSED, 'Client is closed'))
+    }
+    const fastTicket = this.tryAcquireQueueTurnSync()
+    if (fastTicket !== 0) {
+      if (!this.needsCancellation(opts)) {
+        return this.executeForEachRowOnce(sql, params ?? [], onRow, opts, false, fastTicket)
+      }
+      return this.runCanceledForEachRow(fastTicket, sql, params ?? [], onRow, opts)
+    }
+    return this.runQueuedForEachRow(sql, params ?? [], onRow, opts)
   }
 
   async simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
@@ -1179,24 +1258,15 @@ export class PgClient {
   }
 
   private flushWriteCursor(sock: Socket, copy = false): Promise<void> | undefined {
-    const bytes = copy ? this.writeCursor.toUint8Array() : this.writeCursor.view()
-    let pending: Promise<void> | undefined
-    try {
-      pending = this.writeBuffer(sock, bytes)
-    } catch (err) {
-      this.writeCursor.reset()
-      this.writeCursor.shrinkIfOversized()
-      throw err
-    }
-    if (pending === undefined) {
-      this.writeCursor.reset()
-      this.writeCursor.shrinkIfOversized()
-      return undefined
-    }
-    return pending.finally(() => {
-      this.writeCursor.reset()
-      this.writeCursor.shrinkIfOversized()
-    })
+    return flushCursorToBuffer(
+      this.writeCursor,
+      sock,
+      (bytes) => this.writeBuffer(sock, bytes),
+      (next) => {
+        this.writeCursor = next
+      },
+      copy,
+    )
   }
 
   private async runCanceledQuery(
@@ -1579,6 +1649,439 @@ export class PgClient {
           return true
       }
     })
+    } finally {
+      if (releaseTicket !== 0) {
+        this.releaseQueueTurn(releaseTicket)
+      }
+    }
+  }
+
+  private async runCanceledForEachRow(
+    ticket: number,
+    sql: string,
+    params: readonly PgParam[],
+    onRow: (row: readonly PgValue[]) => void,
+    opts: QueryOptions | undefined,
+  ): Promise<void> {
+    try {
+      const cancel = this.beginCancellation(opts)
+      try {
+        await this.executeForEachRowOnce(sql, params, onRow, opts, false, 0)
+      } catch (err) {
+        return cancel.rethrow(err)
+      } finally {
+        cancel.cleanup()
+      }
+    } finally {
+      this.releaseQueueTurn(ticket)
+    }
+  }
+
+  private async runQueuedForEachRow(
+    sql: string,
+    params: readonly PgParam[],
+    onRow: (row: readonly PgValue[]) => void,
+    opts: QueryOptions | undefined,
+  ): Promise<void> {
+    const turn = this.acquireQueueTurn()
+    const ticket = typeof turn === 'number' ? turn : await turn
+    try {
+      if (!this.needsCancellation(opts)) {
+        await this.executeForEachRowOnce(sql, params, onRow, opts, false, 0)
+        return
+      }
+      const cancel = this.beginCancellation(opts)
+      try {
+        await this.executeForEachRowOnce(sql, params, onRow, opts, false, 0)
+      } catch (err) {
+        return cancel.rethrow(err)
+      } finally {
+        cancel.cleanup()
+      }
+    } finally {
+      this.releaseQueueTurn(ticket)
+    }
+  }
+
+  private decodeDataRowForEachInPlace(
+    buf: Uint8Array,
+    start: number,
+    end: number,
+    fields: readonly PgFieldDescription[],
+    formats: readonly PgFormatCode[],
+    columnCodecs: readonly (TypeCodec | undefined)[],
+    scratchRow: PgValue[],
+    onRow: (row: readonly PgValue[]) => void,
+    errorBox: DecodeErrorBox,
+  ): void {
+    if (errorBox.error !== undefined) {
+      return
+    }
+    const colCount = fields.length
+    scratchRow.length = colCount
+    const scannedCount = scanDataRowInPlace(buf, start, end, (colIndex, cellBuf, offset, length) => {
+      if (errorBox.error !== undefined || colIndex >= colCount) {
+        return
+      }
+      const field = fields[colIndex]
+      if (field === undefined) {
+        return
+      }
+      if (length === -1) {
+        scratchRow[colIndex] = null
+        return
+      }
+      const fmt: PgFormatCode =
+        colIndex < formats.length ? (formats[colIndex] ?? 0) : field.format
+      const codec = colIndex < columnCodecs.length ? columnCodecs[colIndex] : undefined
+      try {
+        scratchRow[colIndex] = this.registry.decodeCellInPlace(
+          field.typeOid,
+          fmt,
+          codec,
+          cellBuf,
+          offset,
+          length,
+        )
+      } catch (err) {
+        errorBox.error = err
+      }
+    })
+    if (errorBox.error !== undefined) {
+      return
+    }
+    for (let i = scannedCount; i < colCount; i++) {
+      scratchRow[i] = null
+    }
+    try {
+      onRow(scratchRow)
+    } catch (err) {
+      errorBox.error = err
+    }
+  }
+
+  private decodeDataRowColumnsForEach(
+    columns: readonly (Uint8Array | null)[],
+    fields: readonly PgFieldDescription[],
+    formats: readonly PgFormatCode[],
+    columnCodecs: readonly (TypeCodec | undefined)[],
+    scratchRow: PgValue[],
+    onRow: (row: readonly PgValue[]) => void,
+    errorBox: DecodeErrorBox,
+  ): void {
+    if (errorBox.error !== undefined) {
+      return
+    }
+    const colCount = fields.length
+    scratchRow.length = colCount
+    for (let i = 0; i < colCount; i++) {
+      const field = fields[i]
+      if (field === undefined) continue
+      const colBytes = i < columns.length ? (columns[i] ?? null) : null
+      if (colBytes === null) {
+        scratchRow[i] = null
+      } else {
+        const fmt: PgFormatCode = i < formats.length ? (formats[i] ?? 0) : field.format
+        const codec = i < columnCodecs.length ? columnCodecs[i] : undefined
+        try {
+          scratchRow[i] = this.registry.decodeCellInPlace(
+            field.typeOid,
+            fmt,
+            codec,
+            colBytes,
+            0,
+            colBytes.length,
+          )
+        } catch (err) {
+          errorBox.error = err
+          return
+        }
+      }
+    }
+    try {
+      onRow(scratchRow)
+    } catch (err) {
+      errorBox.error = err
+    }
+  }
+
+  private async executeForEachRowOnce(
+    sql: string,
+    params: readonly PgParam[],
+    onRow: (row: readonly PgValue[]) => void,
+    opts: QueryOptions | undefined,
+    isRetry: boolean,
+    releaseTicket: number,
+  ): Promise<void> {
+    try {
+      const sock = this.ensureReady()
+
+      const inferredOids: number[] = []
+      for (let i = 0; i < params.length; i++) {
+        const p = params[i]
+        inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
+      }
+
+      const cacheEnabled = this.preparedCache.enabled
+      const cacheKey = cacheEnabled ? buildStatementCacheKey(sql, inferredOids) : ''
+      const cached = cacheEnabled ? this.preparedCache.get(cacheKey) : undefined
+
+      if (cached !== undefined) {
+        refreshCachedStatementCodecs(cached, this.registry)
+        const cachedFields = cached.fields
+        const cachedFormats = cached.resultFormats
+        const cachedCodecs = cached.columnCodecs
+
+        const paramFormats: PgFormatCode[] = []
+        const paramBytes: (Uint8Array | null)[] = []
+        for (let i = 0; i < params.length; i++) {
+          const p = params[i]
+          const targetOid = cached.paramOids[i] ?? 0
+          const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, true)
+          paramFormats.push(encoded.format)
+          paramBytes.push(encoded.bytes)
+        }
+
+        this.writeCursor.reset()
+        this.writePendingCloses(this.writeCursor)
+        this.writeCursor.writeBind('', cached.name, paramFormats, paramBytes, cachedFormats)
+        this.writeCursor.writeExecute('', 0)
+        this.writeCursor.writeSync()
+        const pending = this.flushWriteCursor(sock)
+        if (pending !== undefined) await pending
+
+        const scratchRow: PgValue[] = []
+        const errorBox: DecodeErrorBox = { error: undefined }
+        let dbError: PgDatabaseError | undefined = undefined
+
+        const rowHandler: RawDataRowHandler = (buf, payloadStart, payloadEnd): void => {
+          if (errorBox.error !== undefined || dbError !== undefined) {
+            return
+          }
+          this.decodeDataRowForEachInPlace(
+            buf,
+            payloadStart,
+            payloadEnd,
+            cachedFields,
+            cachedFormats,
+            cachedCodecs,
+            scratchRow,
+            onRow,
+            errorBox,
+          )
+        }
+
+        try {
+          await this.runVoidConsumer(rowHandler, (msg, setRowHandler, resolve, reject) => {
+            switch (msg.kind) {
+              case 'CloseComplete':
+              case 'BindComplete':
+                return false
+              case 'DataRow':
+                if (errorBox.error === undefined && dbError === undefined) {
+                  this.decodeDataRowColumnsForEach(
+                    msg.columns,
+                    cachedFields,
+                    cachedFormats,
+                    cachedCodecs,
+                    scratchRow,
+                    onRow,
+                    errorBox,
+                  )
+                }
+                return false
+              case 'CommandComplete':
+              case 'EmptyQueryResponse':
+                setRowHandler(undefined)
+                return false
+              case 'ErrorResponse':
+                setRowHandler(undefined)
+                if (dbError === undefined) {
+                  dbError = pgDatabaseError(msg.fields)
+                }
+                return false
+              case 'ReadyForQuery':
+                setRowHandler(undefined)
+                if (dbError !== undefined) {
+                  reject(dbError)
+                  return true
+                }
+                if (errorBox.error !== undefined) {
+                  reject(errorBox.error)
+                  return true
+                }
+                resolve()
+                return true
+              default:
+                setRowHandler(undefined)
+                reject(
+                  pgProtocolError(
+                    PG_ERR_UNEXPECTED_STATE,
+                    `Unexpected message during cached query execution: ${msg.kind}`,
+                  ),
+                )
+                return true
+            }
+          })
+          return
+        } catch (err) {
+          if (err instanceof PgDatabaseError && err.code === PG_ERR_CACHED_PLAN_INVALIDATED) {
+            this.preparedCache.deleteByKey(cacheKey)
+            this.pendingCloseStatements.push(cached.name)
+            if (this._txStatus === 'I' && !isRetry) {
+              await this.executeForEachRowOnce(sql, params, onRow, opts, true, 0)
+              return
+            }
+          }
+          throw err
+        }
+      }
+
+      const paramFormats: PgFormatCode[] = []
+      const paramBytes: (Uint8Array | null)[] = []
+      for (let i = 0; i < params.length; i++) {
+        const p = params[i]
+        const targetOid = inferredOids[i] ?? 0
+        const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, false)
+        paramFormats.push(encoded.format)
+        paramBytes.push(encoded.bytes)
+      }
+
+      const stmtName = cacheEnabled ? this.preparedCache.nextStatementName() : ''
+      this.writeCursor.reset()
+      this.writePendingCloses(this.writeCursor)
+      this.writeCursor.writeParse(stmtName, sql, inferredOids)
+      this.writeCursor.writeDescribe('S', stmtName)
+      this.writeCursor.writeBind('', stmtName, paramFormats, paramBytes, [0])
+      this.writeCursor.writeExecute('', 0)
+      this.writeCursor.writeSync()
+      const pending = this.flushWriteCursor(sock)
+      if (pending !== undefined) await pending
+
+      let parseCompleted = false
+      let describedParamOids: readonly number[] = inferredOids
+      let fields: readonly PgFieldDescription[] = []
+      let textFormats: readonly PgFormatCode[] = []
+      let columnCodecs: readonly (TypeCodec | undefined)[] = []
+      const scratchRow: PgValue[] = []
+      const errorBox: DecodeErrorBox = { error: undefined }
+      let dbError: PgDatabaseError | undefined = undefined
+
+      await this.runVoidConsumer(undefined, (msg, setRowHandler, resolve, reject) => {
+        switch (msg.kind) {
+          case 'CloseComplete':
+          case 'BindComplete':
+            return false
+          case 'ParseComplete':
+            parseCompleted = true
+            return false
+          case 'ParameterDescription':
+            describedParamOids = msg.oids
+            return false
+          case 'RowDescription': {
+            fields = msg.fields
+            const fmts: PgFormatCode[] = []
+            for (let i = 0; i < msg.fields.length; i++) {
+              fmts.push(0)
+            }
+            textFormats = fmts
+            columnCodecs = this.registry.resolveColumnCodecs(fields)
+            if (dbError === undefined) {
+              const snapFields = fields
+              const snapFormats = textFormats
+              const snapCodecs = columnCodecs
+              setRowHandler((buf, payloadStart, payloadEnd) => {
+                if (errorBox.error !== undefined || dbError !== undefined) {
+                  return
+                }
+                this.decodeDataRowForEachInPlace(
+                  buf,
+                  payloadStart,
+                  payloadEnd,
+                  snapFields,
+                  snapFormats,
+                  snapCodecs,
+                  scratchRow,
+                  onRow,
+                  errorBox,
+                )
+              })
+            }
+            return false
+          }
+          case 'NoData':
+            setRowHandler(undefined)
+            fields = []
+            textFormats = []
+            columnCodecs = []
+            return false
+          case 'DataRow':
+            if (errorBox.error === undefined && dbError === undefined) {
+              this.decodeDataRowColumnsForEach(
+                msg.columns,
+                fields,
+                textFormats,
+                columnCodecs,
+                scratchRow,
+                onRow,
+                errorBox,
+              )
+            }
+            return false
+          case 'CommandComplete':
+          case 'EmptyQueryResponse':
+            setRowHandler(undefined)
+            return false
+          case 'ErrorResponse':
+            setRowHandler(undefined)
+            if (dbError === undefined) {
+              dbError = pgDatabaseError(msg.fields)
+            }
+            return false
+          case 'ReadyForQuery': {
+            setRowHandler(undefined)
+            if (cacheEnabled && parseCompleted) {
+              if (dbError === undefined) {
+                const entry: CachedStatement = {
+                  name: stmtName,
+                  sql,
+                  paramKey: cacheKey,
+                  paramOids: describedParamOids,
+                  fields,
+                  resultFormats: computeResultFormats(fields, this.registry),
+                  columnCodecs: this.registry.resolveColumnCodecs(fields),
+                  registryVersion: this.registry.version,
+                }
+                const evicted = this.preparedCache.put(entry)
+                if (evicted !== undefined) {
+                  this.pendingCloseStatements.push(evicted.name)
+                }
+              } else {
+                this.pendingCloseStatements.push(stmtName)
+              }
+            }
+            if (dbError !== undefined) {
+              reject(dbError)
+              return true
+            }
+            if (errorBox.error !== undefined) {
+              reject(errorBox.error)
+              return true
+            }
+            resolve()
+            return true
+          }
+          default:
+            setRowHandler(undefined)
+            reject(
+              pgProtocolError(
+                PG_ERR_UNEXPECTED_STATE,
+                `Unexpected message during extended query execution: ${msg.kind}`,
+              ),
+            )
+            return true
+        }
+      })
     } finally {
       if (releaseTicket !== 0) {
         this.releaseQueueTurn(releaseTicket)
@@ -2489,6 +2992,81 @@ export class PgClient {
       this.messageQueueHead = 0
     }
     return msg !== undefined ? this.observeMessage(msg) : undefined
+  }
+
+  private runVoidConsumer(
+    initialRowHandler: RawDataRowHandler | undefined,
+    onMessage: (
+      msg: BackendMessage,
+      setRowHandler: (handler: RawDataRowHandler | undefined) => void,
+      resolve: () => void,
+      reject: (err: unknown) => void,
+    ) => boolean,
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false
+      let pendingRowHandler: RawDataRowHandler | undefined = initialRowHandler
+
+      const setRowHandler = (handler: RawDataRowHandler | undefined): void => {
+        pendingRowHandler = handler
+        if (this.activeConsumer !== undefined) {
+          this.activeRowHandler = handler
+        }
+      }
+
+      const finishResolve = (): void => {
+        if (settled) return
+        settled = true
+        this.activeConsumer = undefined
+        this.activeRowHandler = undefined
+        this.activeReject = undefined
+        resolve()
+      }
+
+      const finishReject = (err: unknown): void => {
+        if (settled) return
+        settled = true
+        this.activeConsumer = undefined
+        this.activeRowHandler = undefined
+        this.activeReject = undefined
+        reject(err)
+      }
+
+      while (!settled) {
+        const queued = this.tryReadNextMessageSync()
+        if (queued === undefined) {
+          break
+        }
+        if (onMessage(queued, setRowHandler, finishResolve, finishReject)) {
+          return
+        }
+      }
+      if (settled) {
+        return
+      }
+      if (this.fatalError !== undefined) {
+        finishReject(this.fatalError)
+        return
+      }
+      if (this.closed) {
+        finishReject(pgConnectionError(PG_ERR_CLOSED, 'Client is closed'))
+        return
+      }
+      if (this.pendingWaiter !== undefined || this.activeConsumer !== undefined) {
+        finishReject(
+          pgProtocolError(PG_ERR_UNEXPECTED_STATE, 'Concurrent protocol consumer detected'),
+        )
+        return
+      }
+
+      this.activeRowHandler = pendingRowHandler
+      this.activeReject = (err: Error): void => {
+        finishReject(err)
+      }
+      this.activeConsumer = (msg: BackendMessage): boolean => {
+        return onMessage(msg, setRowHandler, finishResolve, finishReject)
+      }
+    })
   }
 
   private runQueryConsumer(

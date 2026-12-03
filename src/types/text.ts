@@ -658,15 +658,32 @@ export function encodeIntervalText(value: PgParam): string {
     parts.push(`${value.days} days`)
   }
   if (value.microseconds !== 0n || parts.length === 0) {
+    // Use local BigInt literals rather than module-level BigInt constants so this
+    // function stays strict multi-realm safe (threads:module-state-realm).
     const neg = value.microseconds < 0n
     const abs = neg ? -value.microseconds : value.microseconds
-    const hours = abs / 3_600_000_000n
-    const remH = abs % 3_600_000_000n
-    const mins = Number(remH / 60_000_000n)
-    const remM = remH % 60_000_000n
-    const secs = Number(remM / 1_000_000n)
-    const frac = Number(remM % 1_000_000n)
-    const hStr = hours < 10n ? `0${hours.toString()}` : hours.toString()
+    let hStr: string
+    let mins: number
+    let secs: number
+    let frac: number
+    if (abs <= 9_007_199_254_740_991n) {
+      const absNum = Number(abs)
+      const hours = Math.floor(absNum / 3_600_000_000)
+      const remH = absNum - hours * 3_600_000_000
+      mins = Math.floor(remH / 60_000_000)
+      const remM = remH - mins * 60_000_000
+      secs = Math.floor(remM / 1_000_000)
+      frac = remM - secs * 1_000_000
+      hStr = hours < 10 ? `0${hours}` : `${hours}`
+    } else {
+      const hours = abs / 3_600_000_000n
+      const remH = abs % 3_600_000_000n
+      mins = Number(remH / 60_000_000n)
+      const remM = remH % 60_000_000n
+      secs = Number(remM / 1_000_000n)
+      frac = Number(remM % 1_000_000n)
+      hStr = hours < 10n ? `0${hours.toString()}` : hours.toString()
+    }
     let timeStr = `${neg ? '-' : ''}${hStr}:${pad2Int(mins)}:${pad2Int(secs)}`
     if (frac !== 0) {
       let fStr = pad6Int(frac)

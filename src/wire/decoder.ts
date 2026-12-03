@@ -1,3 +1,4 @@
+import { Buffer } from '#buffer'
 import { U8x16 } from '#simd'
 import {
   PG_ERR_INVALID_MESSAGE,
@@ -5,6 +6,7 @@ import {
   parseDiagnosticFields,
   pgProtocolError,
 } from '../errors.ts'
+import { copyBytes, createUtf8Decoder, utf8Text } from '../types/utf8.ts'
 import type {
   BackendMessage,
   PgFieldDescription,
@@ -105,11 +107,11 @@ export function scanDataRowInPlace(
 }
 
 export class WireDecoder {
-  private buf: Uint8Array = new Uint8Array(0)
+  private buf: Uint8Array = Buffer.allocUnsafe(0)
   private readPos = 0
   private writePos = 0
   private readonly maxMessageBytes: number
-  private readonly textDecoder = new TextDecoder()
+  private readonly textDecoder = createUtf8Decoder()
 
   constructor(maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES) {
     if (!Number.isInteger(maxMessageBytes) || maxMessageBytes < 4) {
@@ -160,7 +162,7 @@ export class WireDecoder {
     while (nextCap < needed) {
       nextCap *= 2
     }
-    const next = new Uint8Array(nextCap)
+    const next = Buffer.allocUnsafe(nextCap)
     if (unread > 0) {
       next.set(this.buf.subarray(this.readPos, this.writePos), 0)
     }
@@ -264,13 +266,13 @@ export class WireDecoder {
       this.readPos = 0
       this.writePos = 0
       if (this.buf.length > SHRINK_THRESHOLD_BYTES) {
-        this.buf = new Uint8Array(0)
+        this.buf = Buffer.allocUnsafe(0)
       }
       return
     }
     const unread = this.writePos - this.readPos
     if (this.buf.length > SHRINK_THRESHOLD_BYTES && unread <= COMPACT_TAIL_BYTES) {
-      const next = new Uint8Array(COMPACT_TAIL_BYTES)
+      const next = Buffer.allocUnsafe(COMPACT_TAIL_BYTES)
       next.set(this.buf.subarray(this.readPos, this.writePos), 0)
       this.buf = next
       this.readPos = 0
@@ -329,7 +331,7 @@ export class WireDecoder {
       case 87: // 'W' CopyBothResponse
         return this.decodeCopyResponse('CopyBothResponse', start, end)
       case 100: // 'd' CopyData
-        return { kind: 'CopyData', data: this.buf.slice(start, end) }
+        return { kind: 'CopyData', data: copyBytes(this.buf, start, end) }
       case 99: // 'c' CopyDone
         return { kind: 'CopyDone' }
       default:
@@ -357,7 +359,7 @@ export class WireDecoder {
         }
         return {
           kind: 'AuthenticationMD5Password',
-          salt: this.buf.slice(pos, pos + 4),
+          salt: copyBytes(this.buf, pos, pos + 4),
         }
       }
       case 10: {
@@ -368,7 +370,7 @@ export class WireDecoder {
             break
           }
           const nul = readCStringEnd(this.buf, cur, end)
-          mechanisms.push(this.textDecoder.decode(this.buf.subarray(cur, nul)))
+          mechanisms.push(utf8Text(this.buf, cur, nul - cur, this.textDecoder))
           cur = nul + 1
         }
         return { kind: 'AuthenticationSASL', mechanisms }
@@ -376,12 +378,12 @@ export class WireDecoder {
       case 11:
         return {
           kind: 'AuthenticationSASLContinue',
-          data: this.buf.slice(pos, end),
+          data: copyBytes(this.buf, pos, end),
         }
       case 12:
         return {
           kind: 'AuthenticationSASLFinal',
-          data: this.buf.slice(pos, end),
+          data: copyBytes(this.buf, pos, end),
         }
       default:
         return { kind: 'AuthenticationUnsupported', authType }
@@ -402,10 +404,10 @@ export class WireDecoder {
 
   private decodeParameterStatus(start: number, end: number): BackendMessage {
     const nameEnd = readCStringEnd(this.buf, start, end)
-    const name = this.textDecoder.decode(this.buf.subarray(start, nameEnd))
+    const name = utf8Text(this.buf, start, nameEnd - start, this.textDecoder)
     const valStart = nameEnd + 1
     const valEnd = readCStringEnd(this.buf, valStart, end)
-    const value = this.textDecoder.decode(this.buf.subarray(valStart, valEnd))
+    const value = utf8Text(this.buf, valStart, valEnd - valStart, this.textDecoder)
     return { kind: 'ParameterStatus', name, value }
   }
 
@@ -442,7 +444,7 @@ export class WireDecoder {
     let pos = start + 2
     for (let i = 0; i < count; i++) {
       const nameEnd = readCStringEnd(this.buf, pos, end)
-      const name = this.textDecoder.decode(this.buf.subarray(pos, nameEnd))
+      const name = utf8Text(this.buf, pos, nameEnd - pos, this.textDecoder)
       pos = nameEnd + 1
       const tableOid = readUint32BE(this.buf, pos, end)
       pos += 4
@@ -492,7 +494,7 @@ export class WireDecoder {
       if (length === -1) {
         columns.push(null)
       } else {
-        columns.push(buf.slice(offset, offset + length))
+        columns.push(copyBytes(buf, offset, offset + length))
       }
     })
     return { kind: 'DataRow', columns }
@@ -500,7 +502,7 @@ export class WireDecoder {
 
   private decodeCommandComplete(start: number, end: number): BackendMessage {
     const tagEnd = readCStringEnd(this.buf, start, end)
-    const tag = this.textDecoder.decode(this.buf.subarray(start, tagEnd))
+    const tag = utf8Text(this.buf, start, tagEnd - start, this.textDecoder)
     return { kind: 'CommandComplete', tag }
   }
 
@@ -508,10 +510,10 @@ export class WireDecoder {
     const processId = readInt32BE(this.buf, start, end)
     const chanStart = start + 4
     const chanEnd = readCStringEnd(this.buf, chanStart, end)
-    const channel = this.textDecoder.decode(this.buf.subarray(chanStart, chanEnd))
+    const channel = utf8Text(this.buf, chanStart, chanEnd - chanStart, this.textDecoder)
     const payloadStart = chanEnd + 1
     const payloadEnd = readCStringEnd(this.buf, payloadStart, end)
-    const payload = this.textDecoder.decode(this.buf.subarray(payloadStart, payloadEnd))
+    const payload = utf8Text(this.buf, payloadStart, payloadEnd - payloadStart, this.textDecoder)
     return { kind: 'NotificationResponse', processId, channel, payload }
   }
 
@@ -528,7 +530,7 @@ export class WireDecoder {
     let pos = start + 8
     for (let i = 0; i < count; i++) {
       const optEnd = readCStringEnd(this.buf, pos, end)
-      unrecognizedOptions.push(this.textDecoder.decode(this.buf.subarray(pos, optEnd)))
+      unrecognizedOptions.push(utf8Text(this.buf, pos, optEnd - pos, this.textDecoder))
       pos = optEnd + 1
     }
     return {

@@ -81,6 +81,11 @@ const res = await client.query('SELECT id, title FROM posts WHERE author_id = $1
   rowMode: 'both', // 'map' | 'array' | 'both' (default)
 })
 
+// Synchronous zero-matrix streaming row callback (`row` is reused across rows — do not retain it after `onRow` returns)
+await client.forEachRow('SELECT id, title FROM posts WHERE author_id = $1', [7], (row) => {
+  console.log(row[0], row[1])
+})
+
 // Simple query protocol (multi-statement DDL/migrations)
 const ddl = await client.simple('CREATE TEMP TABLE t(id int); INSERT INTO t VALUES (1);')
 
@@ -320,6 +325,10 @@ const qUpdate = { name: 'touch_user', text: 'UPDATE users SET active = true WHER
 const rows = await db.all(qUser, [1n])
 const maybeUser = await db.one(qUser, [1n]) // throws PgSchemaError (6003) if > 1 row
 const { changes } = await db.run(qUpdate, [1n]) // throws PgProtocolError (2005) if rowCount === null
+await db.forEachRow(qUser, [1n], (row) => {
+  // `row` is reused across rows; do not retain a reference after the callback returns
+  console.log(row[0], row[1])
+})
 
 // Scoped transaction (with nested savepoints)
 await db.transaction(async (tx) => {

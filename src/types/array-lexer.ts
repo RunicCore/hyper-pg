@@ -1,8 +1,9 @@
 // Pure byte/character PostgreSQL text array parser and formatter (zero regexes, #simd accelerated).
 
+import { Buffer } from '#buffer'
 import { U8x16 } from '#simd'
 import { PG_ERR_MALFORMED_VALUE, pgProtocolError } from '../errors.ts'
-import type { Utf8Decoder } from '../errors.ts'
+import { createUtf8Decoder, utf8Text, type Utf8Decoder } from './utf8.ts'
 import { isPgParamArray, isPgTypedParam } from './values.ts'
 import type { PgParam, PgValue } from './values.ts'
 
@@ -159,7 +160,7 @@ export function parseTextArrayBytes(
               'Unterminated double-quoted PostgreSQL array element',
             )
           }
-          const raw = decoder.decode(bytes.subarray(segStart, nextQuote))
+          const raw = utf8Text(bytes, segStart, nextQuote - segStart, decoder)
           pos = nextQuote + 1
           result.push(parseElement(raw))
         } else {
@@ -168,7 +169,7 @@ export function parseTextArrayBytes(
           while (pos < end) {
             if (nextEscape !== -1 && (nextQuote === -1 || nextEscape < nextQuote)) {
               if (nextEscape > segStart) {
-                buf += decoder.decode(bytes.subarray(segStart, nextEscape))
+                buf += utf8Text(bytes, segStart, nextEscape - segStart, decoder)
               }
               const escTarget = nextEscape + 1
               if (escTarget >= end) {
@@ -179,7 +180,7 @@ export function parseTextArrayBytes(
               }
               const charLen = utf8CharByteLength(bytes[escTarget] ?? 0)
               const escEnd = escTarget + charLen <= end ? escTarget + charLen : end
-              buf += decoder.decode(bytes.subarray(escTarget, escEnd))
+              buf += utf8Text(bytes, escTarget, escEnd - escTarget, decoder)
               pos = escEnd
               segStart = pos
               if (nextQuote !== -1 && nextQuote < pos) {
@@ -188,7 +189,7 @@ export function parseTextArrayBytes(
               nextEscape = findByteBounded(bytes, 92, pos, end)
             } else if (nextQuote !== -1) {
               if (nextQuote > segStart) {
-                buf += decoder.decode(bytes.subarray(segStart, nextQuote))
+                buf += utf8Text(bytes, segStart, nextQuote - segStart, decoder)
               }
               pos = nextQuote + 1
               closed = true
@@ -232,7 +233,7 @@ export function parseTextArrayBytes(
         if (isAsciiNullBytes(bytes, elemStart, stop)) {
           result.push(null)
         } else {
-          result.push(parseElement(decoder.decode(bytes.subarray(elemStart, stop))))
+          result.push(parseElement(utf8Text(bytes, elemStart, stop - elemStart, decoder)))
         }
       }
 
@@ -273,8 +274,8 @@ export function parseTextArray(
   parseElement: (raw: string) => PgValue,
   delimiter = ',',
 ): readonly PgValue[] {
-  const bytes = new TextEncoder().encode(text)
-  return parseTextArrayBytes(bytes, 0, bytes.length, new TextDecoder(), parseElement, delimiter)
+  const bytes = Buffer.from(text, 'utf8')
+  return parseTextArrayBytes(bytes, 0, bytes.length, createUtf8Decoder(), parseElement, delimiter)
 }
 
 function needsArrayQuoting(raw: string, delimCode: number): boolean {
