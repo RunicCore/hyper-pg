@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createServer, type Server, type Socket } from 'node:net'
 import { describe, it } from 'node:test'
-import type { PgClient } from '../../src/client/client.ts'
+import { PgClient } from '../../src/client/client.ts'
 import { resolveClientConfig, type ResolvedClientConfig } from '../../src/config.ts'
 import {
   PG_ERR_ACQUIRE_TIMEOUT,
@@ -1126,6 +1126,61 @@ describe('PgPool configuration, PgBouncer mode, concurrency, hygiene & lifecycle
       }
     } finally {
       await pool.close()
+      await node.close()
+    }
+  })
+
+  it('shares one realm-local TypeRegistry across default pooled connections and replays registered types for legacy custom connectors omitting registry', async () => {
+    const node = await startMockPgNode({
+      label: 'registry-node',
+      customTypes: [['shared_enum', 44001]],
+    })
+
+    // 1. Default connector shares the exact same TypeRegistry instance across all pooled clients
+    const defaultPool = new PgPool({
+      host: '127.0.0.1',
+      port: node.port,
+      ssl: { mode: 'disable' },
+      max: 2,
+    })
+    try {
+      const [c1, c2] = await Promise.all([defaultPool.acquire(), defaultPool.acquire()])
+      try {
+        assert.equal(c1.client.registry, c2.client.registry)
+      } finally {
+        c1.release()
+        c2.release()
+      }
+    } finally {
+      await defaultPool.close()
+    }
+
+    // 2. Legacy custom connector ignoring the 4th `registry` parameter still receives applyRegisteredTypes fallback
+    const customPool = new PgPool(
+      {
+        host: '127.0.0.1',
+        port: node.port,
+        ssl: { mode: 'disable' },
+        max: 2,
+      },
+      {
+        connector: (cfg: ResolvedClientConfig, idx: number, sig?: AbortSignal): Promise<PgClient> =>
+          PgClient.connect(cfg, idx, sig),
+      },
+    )
+    try {
+      await customPool.registerTypes(['shared_enum'])
+      const [c1, c2] = await Promise.all([customPool.acquire(), customPool.acquire()])
+      try {
+        assert.notEqual(c1.client.registry, c2.client.registry)
+        assert.equal(c1.client.registry.resolveOidByName('shared_enum'), 44001)
+        assert.equal(c2.client.registry.resolveOidByName('shared_enum'), 44001)
+      } finally {
+        c1.release()
+        c2.release()
+      }
+    } finally {
+      await customPool.close()
       await node.close()
     }
   })

@@ -3,10 +3,11 @@
 
 import { Buffer } from '#buffer'
 import type { TimestamptzMode } from '../config.ts'
-import { PG_ERR_MALFORMED_VALUE, pgProtocolError } from '../errors.ts'
+import { PG_ERR_MALFORMED_VALUE, assertNever, pgProtocolError } from '../errors.ts'
 import { validateNoNul } from '../ident.ts'
 import { copyBytes, createUtf8Decoder, utf8Text, type Utf8Decoder } from './utf8.ts'
 import { formatTextArray, parseTextArray } from './array-lexer.ts'
+import type { WireWriteCursor } from '../wire/encoder.ts'
 import type { PgFieldDescription } from '../wire/messages.ts'
 import {
   createUuidScratch,
@@ -69,6 +70,13 @@ import {
   encodeTimestamptzBinary,
   encodeTimetzBinary,
   encodeUuidBinary,
+  validateBoolBinaryParam,
+  validateFloat4BinaryParam,
+  validateFloat8BinaryParam,
+  validateInt2BinaryParam,
+  validateInt4BinaryParam,
+  validateInt8BinaryParam,
+  validateTextBinaryParam,
 } from './binary.ts'
 import {
   OID_BOOL,
@@ -143,7 +151,7 @@ import {
   formatParamText,
 } from './text.ts'
 import { isPgParamArray, isPgTypedParam } from './values.ts'
-import type { PgParam, PgValue } from './values.ts'
+import type { PgParam, PgTypedParam, PgValue } from './values.ts'
 
 export interface TypeCodec {
   readonly oid: number
@@ -162,6 +170,16 @@ export interface EncodedParam {
   readonly format: 0 | 1
   readonly bytes: Uint8Array | null
 }
+
+/** Top-level unwrapped non-null parameter value (array elements may still contain nested `PgTypedParam`). */
+export type PgScalar = Exclude<PgParam, null | PgTypedParam>
+
+export type ResolvedParam =
+  | { readonly kind: 'null' }
+  | { readonly kind: 'codec-binary'; readonly oid: number; readonly codec: TypeCodec; readonly value: PgScalar }
+  | { readonly kind: 'bytes-binary'; readonly value: Uint8Array }
+  | { readonly kind: 'codec-text'; readonly oid: number; readonly codec: TypeCodec; readonly value: PgScalar }
+  | { readonly kind: 'plain-text'; readonly value: PgScalar }
 
 function encodeDateText(value: PgParam): string {
   if (value instanceof Date) {
@@ -381,7 +399,7 @@ export class TypeRegistry {
     return 0
   }
 
-  encodeParam(param: PgParam, targetOid: number, preferBinary: boolean): EncodedParam {
+  resolveParam(param: PgParam, targetOid: number, preferBinary: boolean): ResolvedParam {
     let oid = targetOid
     let cur: PgParam = param
     while (isPgTypedParam(cur)) {
@@ -392,7 +410,7 @@ export class TypeRegistry {
     }
 
     if (cur === null) {
-      return { format: 0, bytes: null }
+      return { kind: 'null' }
     }
 
     if (oid === 0 && cur instanceof Uint8Array) {
@@ -403,19 +421,158 @@ export class TypeRegistry {
 
     if (preferBinary && !(oid === OID_INTERVAL && typeof cur === 'string')) {
       if (codec !== undefined && codec.encodeBinary !== undefined) {
-        return { format: 1, bytes: codec.encodeBinary(cur) }
+        return { kind: 'codec-binary', oid, codec, value: cur }
       }
       if (cur instanceof Uint8Array) {
-        return { format: 1, bytes: copyBytes(cur, 0, cur.length) }
+        return { kind: 'bytes-binary', value: cur }
       }
     }
 
-    const text =
-      codec !== undefined && codec.encodeText !== undefined
-        ? codec.encodeText(cur)
-        : formatParamText(cur)
-    validateNoNul(text, 'text parameter')
-    return { format: 0, bytes: Buffer.from(text, 'utf8') }
+    if (codec !== undefined && codec.encodeText !== undefined) {
+      return { kind: 'codec-text', oid, codec, value: cur }
+    }
+    return { kind: 'plain-text', value: cur }
+  }
+
+  encodeParam(param: PgParam, targetOid: number, preferBinary: boolean): EncodedParam {
+    const resolved = this.resolveParam(param, targetOid, preferBinary)
+    switch (resolved.kind) {
+      case 'null':
+        return { format: 0, bytes: null }
+      case 'codec-binary': {
+        if (resolved.codec.encodeBinary === undefined) {
+          throw pgProtocolError(
+            PG_ERR_MALFORMED_VALUE,
+            `No binary encoder registered for PostgreSQL OID ${resolved.oid}`,
+          )
+        }
+        return { format: 1, bytes: resolved.codec.encodeBinary(resolved.value) }
+      }
+      case 'bytes-binary':
+        return { format: 1, bytes: copyBytes(resolved.value, 0, resolved.value.length) }
+      case 'codec-text': {
+        if (resolved.codec.encodeText === undefined) {
+          throw pgProtocolError(
+            PG_ERR_MALFORMED_VALUE,
+            `No text encoder registered for PostgreSQL OID ${resolved.oid}`,
+          )
+        }
+        const text = resolved.codec.encodeText(resolved.value)
+        validateNoNul(text, 'text parameter')
+        return { format: 0, bytes: Buffer.from(text, 'utf8') }
+      }
+      case 'plain-text': {
+        const text = formatParamText(resolved.value)
+        validateNoNul(text, 'text parameter')
+        return { format: 0, bytes: Buffer.from(text, 'utf8') }
+      }
+      default:
+        assertNever(resolved)
+    }
+  }
+
+  /** @internal */
+  writeResolvedParamInto(cursor: WireWriteCursor, resolved: ResolvedParam): void {
+    switch (resolved.kind) {
+      case 'null':
+        cursor.writeInt32BE(-1)
+        return
+      case 'bytes-binary':
+        cursor.writeLengthPrefixedBytes(resolved.value)
+        return
+      case 'codec-binary': {
+        if (!this.customOids.has(resolved.oid)) {
+          switch (resolved.oid) {
+            case OID_BOOL: {
+              const b = validateBoolBinaryParam(resolved.value)
+              cursor.writeInt32BE(1)
+              cursor.writeByte(b ? 1 : 0)
+              return
+            }
+            case OID_INT2: {
+              const n = validateInt2BinaryParam(resolved.value)
+              cursor.writeInt32BE(2)
+              cursor.writeInt16BE(n)
+              return
+            }
+            case OID_INT4: {
+              const n = validateInt4BinaryParam(resolved.value)
+              cursor.writeInt32BE(4)
+              cursor.writeInt32BE(n)
+              return
+            }
+            case OID_INT8: {
+              const big = validateInt8BinaryParam(resolved.value)
+              cursor.writeInt32BE(8)
+              cursor.writeInt64BE(big)
+              return
+            }
+            case OID_FLOAT4: {
+              const f = validateFloat4BinaryParam(resolved.value)
+              cursor.writeInt32BE(4)
+              cursor.writeFloat32BE(f)
+              return
+            }
+            case OID_FLOAT8: {
+              const f = validateFloat8BinaryParam(resolved.value)
+              cursor.writeInt32BE(8)
+              cursor.writeFloat64BE(f)
+              return
+            }
+            case OID_CHAR:
+            case OID_NAME:
+            case OID_TEXT:
+            case OID_BPCHAR:
+            case OID_VARCHAR:
+            case OID_JSON: {
+              const s = validateTextBinaryParam(resolved.value)
+              cursor.writeUtf8LengthPrefixed(s)
+              return
+            }
+            case OID_BYTEA: {
+              if (!(resolved.value instanceof Uint8Array)) {
+                throw pgProtocolError(
+                  PG_ERR_MALFORMED_VALUE,
+                  'Expected Uint8Array for bytea binary parameter',
+                )
+              }
+              cursor.writeLengthPrefixedBytes(resolved.value)
+              return
+            }
+            default:
+              break
+          }
+        }
+        if (resolved.codec.encodeBinary === undefined) {
+          throw pgProtocolError(
+            PG_ERR_MALFORMED_VALUE,
+            `No binary encoder registered for PostgreSQL OID ${resolved.oid}`,
+          )
+        }
+        cursor.writeLengthPrefixedBytes(resolved.codec.encodeBinary(resolved.value))
+        return
+      }
+      case 'codec-text': {
+        if (resolved.codec.encodeText === undefined) {
+          throw pgProtocolError(
+            PG_ERR_MALFORMED_VALUE,
+            `No text encoder registered for PostgreSQL OID ${resolved.oid}`,
+          )
+        }
+        const text = resolved.codec.encodeText(resolved.value)
+        validateNoNul(text, 'text parameter')
+        cursor.writeUtf8LengthPrefixed(text)
+        return
+      }
+      case 'plain-text': {
+        const text = formatParamText(resolved.value)
+        validateNoNul(text, 'text parameter')
+        cursor.writeUtf8LengthPrefixed(text)
+        return
+      }
+      default:
+        assertNever(resolved)
+    }
   }
 
   private registerArrayCodec(arrayOid: number, elemOid: number): void {

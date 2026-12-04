@@ -24,6 +24,8 @@ export class WireWriteCursor {
   private pos = 0
   private readonly initialCapacity: number
   private readonly textEncoder = new TextEncoder()
+  private readonly floatScratch = new Uint8Array(8)
+  private readonly floatView = new DataView(this.floatScratch.buffer)
 
   constructor(initialCapacity = DEFAULT_CURSOR_CAPACITY) {
     const cap =
@@ -79,6 +81,44 @@ export class WireWriteCursor {
     this.pos += 4
   }
 
+  writeInt64BE(value: bigint): void {
+    this.ensureCapacity(8)
+    const v = value < 0n ? value + (1n << 64n) : value
+    this.buf[this.pos] = Number((v >> 56n) & 0xffn)
+    this.buf[this.pos + 1] = Number((v >> 48n) & 0xffn)
+    this.buf[this.pos + 2] = Number((v >> 40n) & 0xffn)
+    this.buf[this.pos + 3] = Number((v >> 32n) & 0xffn)
+    this.buf[this.pos + 4] = Number((v >> 24n) & 0xffn)
+    this.buf[this.pos + 5] = Number((v >> 16n) & 0xffn)
+    this.buf[this.pos + 6] = Number((v >> 8n) & 0xffn)
+    this.buf[this.pos + 7] = Number(v & 0xffn)
+    this.pos += 8
+  }
+
+  writeFloat32BE(value: number): void {
+    this.ensureCapacity(4)
+    this.floatView.setFloat32(0, value, false)
+    this.buf[this.pos] = this.floatScratch[0] ?? 0
+    this.buf[this.pos + 1] = this.floatScratch[1] ?? 0
+    this.buf[this.pos + 2] = this.floatScratch[2] ?? 0
+    this.buf[this.pos + 3] = this.floatScratch[3] ?? 0
+    this.pos += 4
+  }
+
+  writeFloat64BE(value: number): void {
+    this.ensureCapacity(8)
+    this.floatView.setFloat64(0, value, false)
+    this.buf[this.pos] = this.floatScratch[0] ?? 0
+    this.buf[this.pos + 1] = this.floatScratch[1] ?? 0
+    this.buf[this.pos + 2] = this.floatScratch[2] ?? 0
+    this.buf[this.pos + 3] = this.floatScratch[3] ?? 0
+    this.buf[this.pos + 4] = this.floatScratch[4] ?? 0
+    this.buf[this.pos + 5] = this.floatScratch[5] ?? 0
+    this.buf[this.pos + 6] = this.floatScratch[6] ?? 0
+    this.buf[this.pos + 7] = this.floatScratch[7] ?? 0
+    this.pos += 8
+  }
+
   writeBytes(data: Uint8Array): void {
     if (data.length === 0) {
       return
@@ -86,6 +126,25 @@ export class WireWriteCursor {
     this.ensureCapacity(data.length)
     this.buf.set(data, this.pos)
     this.pos += data.length
+  }
+
+  writeLengthPrefixedBytes(data: Uint8Array): void {
+    this.writeInt32BE(data.length)
+    this.writeBytes(data)
+  }
+
+  writeUtf8LengthPrefixed(value: string): void {
+    if (value.length === 0) {
+      this.writeInt32BE(0)
+      return
+    }
+    this.ensureCapacity(4 + value.length * 3)
+    const lenPos = this.pos
+    this.pos += 4
+    const encoded = this.textEncoder.encodeInto(value, this.buf.subarray(this.pos))
+    const written = encoded.written ?? 0
+    writeInt32BEAt(this.buf, lenPos, written)
+    this.pos += written
   }
 
   writeCString(value: string, label: string): void {
@@ -240,6 +299,46 @@ export class WireWriteCursor {
           this.writeInt32BE(p.length)
           this.writeBytes(p)
         }
+      }
+
+      this.writeInt16BE(resultFormats.length)
+      if (resultFormats.length > 0) {
+        this.ensureCapacity(resultFormats.length * 2)
+        for (let i = 0; i < resultFormats.length; i++) {
+          writeInt16BEAt(this.buf, this.pos, resultFormats[i] ?? 0)
+          this.pos += 2
+        }
+      }
+
+      this.endFrame(lenPos)
+    } catch (err) {
+      this.pos = startPos
+      throw err
+    }
+  }
+
+  writeBindCustom(
+    portalName: string,
+    statementName: string,
+    paramCount: number,
+    writeParamFormats: (cursor: WireWriteCursor) => void,
+    writeParamValues: (cursor: WireWriteCursor) => void,
+    resultFormats: readonly PgFormatCode[],
+  ): void {
+    const startPos = this.pos
+    try {
+      const lenPos = this.beginFrame(66) // 'B'
+      this.writeCString(portalName, 'portal name')
+      this.writeCString(statementName, 'statement name')
+
+      this.writeInt16BE(paramCount)
+      if (paramCount > 0) {
+        writeParamFormats(this)
+      }
+
+      this.writeInt16BE(paramCount)
+      if (paramCount > 0) {
+        writeParamValues(this)
       }
 
       this.writeInt16BE(resultFormats.length)

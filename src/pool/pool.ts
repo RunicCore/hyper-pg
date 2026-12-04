@@ -31,6 +31,7 @@ import {
   type TransactionOptions,
   type TransactionRetryOptions,
 } from '../features/transaction.ts'
+import { TypeRegistry } from '../types/registry.ts'
 import type { PgParam } from '../types/values.ts'
 import { connectWithHa, type HostConnector } from './ha.ts'
 
@@ -63,8 +64,6 @@ interface PoolEntry {
   readonly createdAtMs: number
   readonly maxLifetimeAtMs: number
   lastUsedAtMs: number
-  idleTimer: ReturnType<typeof setTimeout> | undefined
-  lifetimeTimer: ReturnType<typeof setTimeout> | undefined
   inUse: boolean
   retired: boolean
 }
@@ -113,6 +112,7 @@ export class PgPool {
   private readonly connector: HostConnector | undefined
   private readonly nowMs: () => number
   private readonly random: () => number
+  private readonly registry: TypeRegistry
 
   private readonly allEntries = new Set<PoolEntry>()
   private readonly entryDetachFns = new Map<PoolEntry, () => void>()
@@ -121,6 +121,8 @@ export class PgPool {
   private readonly registeredNamedOids = new Map<string, number>()
   private readonly closingPromises = new Set<Promise<void>>()
 
+  private sweepTimer: ReturnType<typeof setTimeout> | undefined = undefined
+  private sweepDueAtMs = 0
   private connectingCount = 0
   private closed = false
   private closePromise: Promise<void> | undefined = undefined
@@ -131,6 +133,10 @@ export class PgPool {
     this.connector = hooks?.connector
     this.nowMs = hooks?.nowMs !== undefined ? hooks.nowMs : () => Date.now()
     this.random = hooks?.random !== undefined ? hooks.random : () => Math.random()
+    this.registry = new TypeRegistry({
+      int8AsNumber: this.config.int8AsNumber,
+      timestamptzMode: this.config.timestamptzMode,
+    })
   }
 
   get stats(): PoolStats {
@@ -177,7 +183,6 @@ export class PgPool {
     while (this.idleEntries.length > 0) {
       const entry = this.idleEntries.pop()
       if (entry === undefined) break
-      this.clearEntryTimers(entry)
       if (!this.isEntryHealthy(entry) || this.isEntryExpired(entry, now)) {
         this.retireEntry(entry, false)
         continue
@@ -315,10 +320,13 @@ export class PgPool {
         const oid = borrowed.client.registry.resolveOidByName(name)
         if (oid !== undefined) {
           this.registeredNamedOids.set(name, oid)
+          this.registry.registerNamedOid(name, oid)
         }
       }
       for (const entry of this.allEntries) {
-        this.applyRegisteredTypes(entry.client)
+        if (entry.client.registry !== this.registry) {
+          this.applyRegisteredTypes(entry.client)
+        }
       }
     } finally {
       borrowed.release()
@@ -340,6 +348,7 @@ export class PgPool {
 
   private async performClose(drainTimeoutMs: number): Promise<void> {
     this.closed = true
+    this.clearSweepTimer()
 
     // Reject all queued waiters immediately
     const closedErr = pgConnectionError(PG_ERR_CLOSED, 'Pool is closed')
@@ -391,7 +400,6 @@ export class PgPool {
       for (let i = 0; i < remaining.length; i++) {
         const entry = remaining[i]
         if (entry === undefined) continue
-        this.clearEntryTimers(entry)
         this.detachEntry(entry)
         entry.retired = true
         this.allEntries.delete(entry)
@@ -410,8 +418,10 @@ export class PgPool {
   }
 
   private async openNewEntry(signal?: AbortSignal): Promise<PoolEntry> {
-    const client = await connectWithHa(this.config, signal, this.connector)
-    this.applyRegisteredTypes(client)
+    const client = await connectWithHa(this.config, signal, this.connector, this.registry)
+    if (client.registry !== this.registry) {
+      this.applyRegisteredTypes(client)
+    }
     const createdAtMs = this.nowMs()
     const maxLifetimeAtMs =
       this.config.maxLifetimeMs > 0
@@ -423,8 +433,6 @@ export class PgPool {
       createdAtMs,
       maxLifetimeAtMs,
       lastUsedAtMs: createdAtMs,
-      idleTimer: undefined,
-      lifetimeTimer: undefined,
       inUse: false,
       retired: false,
     }
@@ -433,8 +441,7 @@ export class PgPool {
       if (entry.retired || entry.inUse) {
         return
       }
-      pool.removeIdleEntry(entry)
-      pool.retireEntry(entry, true)
+      pool.retireIdle(entry, true)
     })
     this.entryDetachFns.set(entry, detach)
     return entry
@@ -536,56 +543,141 @@ export class PgPool {
     entry.inUse = false
     entry.lastUsedAtMs = this.nowMs()
     this.idleEntries.push(entry)
-    this.armIdleTimers(entry)
+    this.scheduleSweepFor(entry)
     this.checkDrainComplete()
   }
 
-  private armIdleTimers(entry: PoolEntry): void {
-    this.clearEntryTimers(entry)
+  private clearSweepTimer(): void {
+    if (this.sweepTimer !== undefined) {
+      clearTimeout(this.sweepTimer)
+      this.sweepTimer = undefined
+    }
+    this.sweepDueAtMs = 0
+  }
+
+  private armSweepTimer(dueAtMs: number): void {
+    this.clearSweepTimer()
+    if (this.closed) {
+      return
+    }
+    const delayMs = Math.max(0, dueAtMs - this.nowMs())
+    this.sweepDueAtMs = dueAtMs
     const pool: PgPool = this
+    this.sweepTimer = setTimeout(() => {
+      pool.sweepTimer = undefined
+      pool.sweepDueAtMs = 0
+      pool.runSweep()
+    }, delayMs)
+  }
 
+  private nextRetirableDueMs(): number | undefined {
+    const canIdleRetire =
+      this.config.idleTimeoutMs > 0 && this.allEntries.size > this.config.min
+    let earliest: number | undefined = undefined
+    for (let i = 0; i < this.idleEntries.length; i++) {
+      const entry = this.idleEntries[i]
+      if (entry === undefined || entry.retired || entry.inUse) {
+        continue
+      }
+      if (entry.maxLifetimeAtMs > 0 && (earliest === undefined || entry.maxLifetimeAtMs < earliest)) {
+        earliest = entry.maxLifetimeAtMs
+      }
+      if (canIdleRetire) {
+        const idleDue = entry.lastUsedAtMs + this.config.idleTimeoutMs
+        if (earliest === undefined || idleDue < earliest) {
+          earliest = idleDue
+        }
+      }
+    }
+    return earliest
+  }
+
+  private scheduleSweepFor(entry: PoolEntry): void {
+    if (this.closed) {
+      return
+    }
+    const canIdleRetire =
+      this.config.idleTimeoutMs > 0 && this.allEntries.size > this.config.min
+    let due: number | undefined = entry.maxLifetimeAtMs > 0 ? entry.maxLifetimeAtMs : undefined
+    if (canIdleRetire) {
+      const idleDue = entry.lastUsedAtMs + this.config.idleTimeoutMs
+      if (due === undefined || idleDue < due) {
+        due = idleDue
+      }
+    }
+    if (due === undefined) {
+      return
+    }
+    if (this.sweepTimer === undefined || due < this.sweepDueAtMs) {
+      const earliest = this.nextRetirableDueMs()
+      if (earliest !== undefined) {
+        this.armSweepTimer(earliest)
+      }
+    }
+  }
+
+  private runSweep(): void {
+    if (this.closed) {
+      return
+    }
+    const now = this.nowMs()
+
+    // 1. Coldest-first (index 0 upward): retire idle entries past maxLifetimeAtMs
+    let i = 0
+    while (i < this.idleEntries.length) {
+      const entry = this.idleEntries[i]
+      if (entry === undefined) {
+        i += 1
+        continue
+      }
+      if (
+        !entry.retired &&
+        !entry.inUse &&
+        entry.maxLifetimeAtMs > 0 &&
+        now >= entry.maxLifetimeAtMs
+      ) {
+        this.retireIdle(entry, true)
+        continue
+      }
+      i += 1
+    }
+
+    // 2. Coldest-first (index 0 upward): retire idle entries past idleTimeoutMs while above min
     if (this.config.idleTimeoutMs > 0) {
-      entry.idleTimer = setTimeout(() => {
-        entry.idleTimer = undefined
-        if (entry.inUse || entry.retired || pool.closed) {
-          return
+      let j = 0
+      while (j < this.idleEntries.length && this.allEntries.size > this.config.min) {
+        const entry = this.idleEntries[j]
+        if (entry === undefined) {
+          j += 1
+          continue
         }
-        if (pool.allEntries.size > pool.config.min) {
-          pool.removeIdleEntry(entry)
-          pool.retireEntry(entry, false)
+        if (
+          !entry.retired &&
+          !entry.inUse &&
+          now - entry.lastUsedAtMs >= this.config.idleTimeoutMs
+        ) {
+          this.retireIdle(entry, false)
+          continue
         }
-      }, this.config.idleTimeoutMs)
+        j += 1
+      }
     }
 
-    if (entry.maxLifetimeAtMs > 0) {
-      const remainingMs = Math.max(0, entry.maxLifetimeAtMs - this.nowMs())
-      entry.lifetimeTimer = setTimeout(() => {
-        entry.lifetimeTimer = undefined
-        if (entry.inUse || entry.retired || pool.closed) {
-          return
-        }
-        pool.removeIdleEntry(entry)
-        pool.retireEntry(entry, true)
-      }, remainingMs)
+    // 3. Reschedule once from nextRetirableDueMs() (undefined => no timer, 0 spin)
+    if (!this.closed) {
+      const nextDue = this.nextRetirableDueMs()
+      if (nextDue !== undefined) {
+        this.armSweepTimer(nextDue)
+      }
     }
   }
 
-  private clearEntryTimers(entry: PoolEntry): void {
-    if (entry.idleTimer !== undefined) {
-      clearTimeout(entry.idleTimer)
-      entry.idleTimer = undefined
-    }
-    if (entry.lifetimeTimer !== undefined) {
-      clearTimeout(entry.lifetimeTimer)
-      entry.lifetimeTimer = undefined
-    }
-  }
-
-  private removeIdleEntry(entry: PoolEntry): void {
+  private retireIdle(entry: PoolEntry, replenish: boolean): void {
     const idx = this.idleEntries.indexOf(entry)
     if (idx !== -1) {
       this.idleEntries.splice(idx, 1)
     }
+    this.retireEntry(entry, replenish)
   }
 
   private retireEntry(entry: PoolEntry, allowReplenish: boolean): void {
@@ -594,7 +686,6 @@ export class PgPool {
     }
     entry.retired = true
     entry.inUse = false
-    this.clearEntryTimers(entry)
     this.detachEntry(entry)
     this.allEntries.delete(entry)
     this.trackClose(entry.client)

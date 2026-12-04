@@ -14,19 +14,22 @@ import {
   pgTimeoutError,
   unknownToError,
 } from '../errors.ts'
+import type { TypeRegistry } from '../types/registry.ts'
 
 export type HostConnector = (
   config: ResolvedClientConfig,
   endpointIndex: number,
   signal?: AbortSignal,
+  registry?: TypeRegistry,
 ) => Promise<PgClient>
 
 function defaultHostConnector(
   config: ResolvedClientConfig,
   endpointIndex: number,
   signal?: AbortSignal,
+  registry?: TypeRegistry,
 ): Promise<PgClient> {
-  return PgClient.connect(config, endpointIndex, signal)
+  return PgClient.connect(config, endpointIndex, signal, registry)
 }
 
 function formatEndpoint(ep: PgHostEndpoint): string {
@@ -114,6 +117,7 @@ async function tryHostsPass(
   required: 'any' | Exclude<TargetSessionAttrs, 'any' | 'prefer-standby'>,
   connectHost: HostConnector,
   signal: AbortSignal | undefined,
+  registry: TypeRegistry | undefined,
   lastErr: { value: Error | undefined },
 ): Promise<PgClient | undefined> {
   for (let i = 0; i < config.hosts.length; i++) {
@@ -123,7 +127,7 @@ async function tryHostsPass(
 
     let client: PgClient | undefined = undefined
     try {
-      client = await connectHost(config, i, signal)
+      client = await connectHost(config, i, signal, registry)
       if (signal !== undefined && signal.aborted) {
         await safeCloseClient(client)
         throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
@@ -153,6 +157,7 @@ export async function connectWithHa(
   config: ResolvedClientConfig,
   signal?: AbortSignal,
   connector?: HostConnector,
+  registry?: TypeRegistry,
 ): Promise<PgClient> {
   if (signal !== undefined && signal.aborted) {
     throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Connection canceled by AbortSignal', 0)
@@ -164,16 +169,16 @@ export async function connectWithHa(
   const mode = config.targetSessionAttrs
 
   if (mode === 'prefer-standby') {
-    const standby = await tryHostsPass(config, 'standby', connectHost, signal, lastErr)
+    const standby = await tryHostsPass(config, 'standby', connectHost, signal, registry, lastErr)
     if (standby !== undefined) {
       return standby
     }
-    const fallback = await tryHostsPass(config, 'any', connectHost, signal, lastErr)
+    const fallback = await tryHostsPass(config, 'any', connectHost, signal, registry, lastErr)
     if (fallback !== undefined) {
       return fallback
     }
   } else {
-    const matched = await tryHostsPass(config, mode, connectHost, signal, lastErr)
+    const matched = await tryHostsPass(config, mode, connectHost, signal, registry, lastErr)
     if (matched !== undefined) {
       return matched
     }

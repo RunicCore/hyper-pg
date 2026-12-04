@@ -148,6 +148,10 @@ try {
 await pool.close(5_000) // drainTimeoutMs (default 5000)
 ```
 
+### Shared Realm-Local `TypeRegistry`
+
+Each `PgPool` instance owns a single realm-local `TypeRegistry` (configured with the pool's `int8AsNumber` and `timestamptzMode`) and passes it to `connectWithHa(config, signal, connector, registry)` and `PgClient.connect(config, endpointIndex, signal, registry)` so all pooled connections share one registry without per-connection registry duplication or `registerTypes()` replay. Custom `HostConnector` implementations that omit the optional 4th `registry` argument remain backward-compatible: `PgPool` detects `client.registry !== poolRegistry` and replays `registerTypes()` entries onto the client's registry automatically.
+
 ### Multi-Host `targetSessionAttrs` Modes
 
 | Mode | Selection Rule |
