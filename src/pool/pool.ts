@@ -112,7 +112,7 @@ export class PgPool {
   private readonly connector: HostConnector | undefined
   private readonly nowMs: () => number
   private readonly random: () => number
-  private readonly registry: TypeRegistry
+  private registry: TypeRegistry | undefined = undefined
 
   private readonly allEntries = new Set<PoolEntry>()
   private readonly entryDetachFns = new Map<PoolEntry, () => void>()
@@ -133,10 +133,16 @@ export class PgPool {
     this.connector = hooks?.connector
     this.nowMs = hooks?.nowMs !== undefined ? hooks.nowMs : () => Date.now()
     this.random = hooks?.random !== undefined ? hooks.random : () => Math.random()
-    this.registry = new TypeRegistry({
-      int8AsNumber: this.config.int8AsNumber,
-      timestamptzMode: this.config.timestamptzMode,
-    })
+  }
+
+  private getRegistry(): TypeRegistry {
+    if (this.registry === undefined) {
+      this.registry = new TypeRegistry({
+        int8AsNumber: this.config.int8AsNumber,
+        timestamptzMode: this.config.timestamptzMode,
+      })
+    }
+    return this.registry
   }
 
   get stats(): PoolStats {
@@ -320,11 +326,12 @@ export class PgPool {
         const oid = borrowed.client.registry.resolveOidByName(name)
         if (oid !== undefined) {
           this.registeredNamedOids.set(name, oid)
-          this.registry.registerNamedOid(name, oid)
+          this.getRegistry().registerNamedOid(name, oid)
         }
       }
+      const sharedRegistry = this.getRegistry()
       for (const entry of this.allEntries) {
-        if (entry.client.registry !== this.registry) {
+        if (entry.client.registry !== sharedRegistry) {
           this.applyRegisteredTypes(entry.client)
         }
       }
@@ -418,8 +425,9 @@ export class PgPool {
   }
 
   private async openNewEntry(signal?: AbortSignal): Promise<PoolEntry> {
-    const client = await connectWithHa(this.config, signal, this.connector, this.registry)
-    if (client.registry !== this.registry) {
+    const sharedRegistry = this.getRegistry()
+    const client = await connectWithHa(this.config, signal, this.connector, sharedRegistry)
+    if (client.registry !== sharedRegistry) {
       this.applyRegisteredTypes(client)
     }
     const createdAtMs = this.nowMs()
