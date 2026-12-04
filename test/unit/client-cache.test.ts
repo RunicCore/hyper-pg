@@ -27,6 +27,8 @@ import {
   type PgDiagnosticFields,
 } from '../../src/errors.ts'
 import { OID_INT4, OID_INT8, OID_TEXT } from '../../src/types/oids.ts'
+import { TypeRegistry } from '../../src/types/registry.ts'
+import { pgInt4, pgText } from '../../src/types/values.ts'
 import { concatChunks } from '../../src/wire/encoder.ts'
 import type { PgFormatCode, PgTxStatus } from '../../src/wire/messages.ts'
 
@@ -426,6 +428,7 @@ describe('PreparedStatementCache', () => {
     name,
     sql,
     paramKey: buildStatementCacheKey(sql, oids),
+    keyOids: oids,
     paramOids: oids,
     fields: [],
     resultFormats: [],
@@ -486,6 +489,82 @@ describe('PreparedStatementCache', () => {
     assert.equal(cache.put(e), undefined)
     assert.equal(cache.get(e.paramKey), undefined)
     assert.equal(cache.size, 0)
+  })
+
+  it('put -> getFast promotes MRU and protects against LRU eviction', () => {
+    const reg = new TypeRegistry()
+    const cache = new PreparedStatementCache({ kind: 'lru', max: 2 })
+    const e1 = makeEntry('_hpg_1', 'SELECT $1', [0])
+    const e2 = makeEntry('_hpg_2', 'SELECT $1 + 1', [0])
+    const e3 = makeEntry('_hpg_3', 'SELECT $1 + 2', [0])
+
+    cache.put(e1)
+    cache.put(e2)
+    // Promote e1 via getFast so e2 becomes oldest
+    assert.equal(cache.getFast('SELECT $1', [42], reg), e1)
+    // Second hit on MRU stays a hit
+    assert.equal(cache.getFast('SELECT $1', [99], reg), e1)
+
+    const evicted = cache.put(e3)
+    assert.equal(evicted, e2)
+    assert.equal(cache.getFast('SELECT $1', [1], reg), e1)
+    assert.equal(cache.getFast('SELECT $1 + 1', [1], reg), undefined)
+  })
+
+  it('get -> getFast preserves MRU ordering and refreshes bySqlFirst', () => {
+    const reg = new TypeRegistry()
+    const cache = new PreparedStatementCache({ kind: 'lru', max: 2 })
+    const e1 = makeEntry('_hpg_1', 'SELECT $1', [OID_INT4])
+    const e2 = makeEntry('_hpg_2', 'SELECT $1', [OID_TEXT])
+    const e3 = makeEntry('_hpg_3', 'SELECT 3', [])
+
+    cache.put(e1)
+    cache.put(e2)
+    // Promote e1 via get() -> updates both MRU and bySqlFirst to e1
+    assert.equal(cache.get(e1.paramKey), e1)
+    assert.equal(cache.getFast('SELECT $1', [pgInt4(7)], reg), e1)
+
+    // Inserting e3 must evict e2 (oldest), NOT e1
+    const evicted = cache.put(e3)
+    assert.equal(evicted, e2)
+    assert.equal(cache.getFast('SELECT $1', [pgInt4(7)], reg), e1)
+  })
+
+  it('preserves sibling OID variant in bySqlFirst when older sibling is evicted or deleted', () => {
+    const reg = new TypeRegistry()
+    const cache = new PreparedStatementCache({ kind: 'lru', max: 2 })
+    const vInt = makeEntry('_hpg_1', 'SELECT $1', [OID_INT4])
+    const vText = makeEntry('_hpg_2', 'SELECT $1', [OID_TEXT])
+
+    cache.put(vInt)
+    cache.put(vText)
+    // bySqlFirst points to vText; deleting vInt must NOT delete vText from bySqlFirst
+    assert.equal(cache.deleteByKey(vInt.paramKey), vInt)
+    assert.equal(cache.getFast('SELECT $1', [pgText('hi')], reg), vText)
+
+    // Re-insert vInt, promote vText, then evict vInt via capacity overflow
+    cache.put(vInt)
+    assert.equal(cache.get(vText.paramKey), vText)
+    const other = makeEntry('_hpg_3', 'SELECT 3', [])
+    assert.equal(cache.put(other), vInt)
+    assert.equal(cache.getFast('SELECT $1', [pgText('still-here')], reg), vText)
+  })
+
+  it('never returns evicted or deleted statements from getFast', () => {
+    const reg = new TypeRegistry()
+    const cache = new PreparedStatementCache({ kind: 'lru', max: 2 })
+    const e1 = makeEntry('_hpg_1', 'SELECT 1', [])
+    const e2 = makeEntry('_hpg_2', 'SELECT 2', [])
+    const e3 = makeEntry('_hpg_3', 'SELECT 3', [])
+
+    cache.put(e1)
+    cache.put(e2)
+    assert.equal(cache.put(e3), e1)
+    assert.equal(cache.getFast('SELECT 1', [], reg), undefined)
+
+    assert.equal(cache.deleteByKey(e2.paramKey), e2)
+    assert.equal(cache.getFast('SELECT 2', [], reg), undefined)
+    assert.equal(cache.getFast('SELECT 3', [], reg), e3)
   })
 })
 
@@ -1846,6 +1925,167 @@ describe('PgClient extended query, LRU cache, invalidation retry, FIFO, pipeline
       assert.equal(s2.rows[0]?.get('c'), 'bin:de:ad')
       assert.deepEqual(bindCalls[4]?.resultFormats, [1])
       await stmt.close()
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('invalidates cached.paramKey and retries after a getFast parameterized cache hit receives 0A000', async () => {
+    const parsedNames: string[] = []
+    const closedNames: string[] = []
+    let bindCount = 0
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      let inError = false
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'S') {
+            inError = false
+            sock.write(msgReadyForQuery('I'))
+          } else if (inError) {
+            continue
+          } else if (msg.tag === 'C') {
+            closedNames.push(readCStringAt(msg.payload, 1).value)
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'P') {
+            parsedNames.push(parseParsePayload(msg.payload).stmt)
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([OID_INT4]),
+                msgRowDescription([{ name: 'v', typeOid: OID_INT4, format: 0 }]),
+              ]),
+            )
+          } else if (msg.tag === 'B') {
+            bindCount += 1
+            if (bindCount === 2) {
+              inError = true
+              sock.write(
+                msgDiagnostic('E', [
+                  ['V', 'ERROR'],
+                  ['C', '0A000'],
+                  ['M', 'cached plan must not change result type'],
+                  ['R', 'RevalidateCachedQuery'],
+                ]),
+              )
+            } else {
+              sock.write(msgBindComplete())
+            }
+          } else if (msg.tag === 'E') {
+            sock.write(concatChunks([msgDataRow([utf8('9')]), msgCommandComplete('SELECT 1')]))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+    })
+
+    try {
+      // 1st call populates cache with parameterized statement
+      const r1 = await client.query('SELECT v FROM t WHERE id = $1', [10])
+      assert.equal(r1.rows[0]?.get('v'), 9)
+      assert.equal(parsedNames.length, 1)
+
+      // 2nd call hits getFast(), gets 0A000, deletes cached.paramKey, closes old stmt, and retries
+      const r2 = await client.query('SELECT v FROM t WHERE id = $1', [10])
+      assert.equal(r2.rows[0]?.get('v'), 9)
+      assert.equal(bindCount, 3)
+      assert.equal(parsedNames.length, 2)
+      assert.deepEqual(closedNames, [parsedNames[0]])
+    } finally {
+      await client.close()
+      await server.close()
+    }
+  })
+
+  it('preserves pendingCloseStatements when writeBindDirect throws on a cached query hit', async () => {
+    const closedStatements: string[] = []
+
+    const server = await startMockPgServer((sock) => {
+      const reader = new FrontendFrameReader()
+      let lastResultFormats: readonly number[] = [0]
+
+      sock.on('data', (chunk) => {
+        reader.push(chunk)
+        const startup = reader.readStartupOrCancel()
+        if (startup !== null && startup.kind === 'startup') {
+          sock.write(concatChunks([msgAuthOk(), msgReadyForQuery('I')]))
+        }
+        while (true) {
+          const msg = reader.nextMessage()
+          if (msg === null) break
+          if (msg.tag === 'C') {
+            closedStatements.push(readCStringAt(msg.payload, 1).value)
+            sock.write(msgCloseComplete())
+          } else if (msg.tag === 'P') {
+            sock.write(msgParseComplete())
+          } else if (msg.tag === 'D') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([OID_INT4]),
+                msgRowDescription([{ name: 'v', typeOid: OID_INT4, format: 0 }]),
+              ]),
+            )
+          } else if (msg.tag === 'B') {
+            lastResultFormats = parseBindPayload(msg.payload).resultFormats
+            sock.write(msgBindComplete())
+          } else if (msg.tag === 'E') {
+            const col = lastResultFormats[0] === 1 ? int4Bin(1) : utf8('1')
+            sock.write(concatChunks([msgDataRow([col]), msgCommandComplete('SELECT 1')]))
+          } else if (msg.tag === 'S') {
+            sock.write(msgReadyForQuery('I'))
+          } else if (msg.tag === 'X') {
+            sock.end()
+          }
+        }
+      })
+    })
+
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: server.port,
+      user: 'postgres',
+      database: 'postgres',
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'lru', max: 1 },
+    })
+
+    try {
+      // Populate cache with _hpg_1, then evict _hpg_1 by caching _hpg_2
+      await client.query('SELECT $1::int4 AS a', [1])
+      await client.query('SELECT $1::int4 AS b', [2])
+      assert.deepEqual(closedStatements, [])
+
+      // Cached hit on _hpg_2 with invalid int4 param throws inside writeBindDirect -> must NOT clear pendingCloseStatements
+      await assert.rejects(
+        () => client.query('SELECT $1::int4 AS b', ['not-an-int']),
+        (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_MALFORMED_VALUE,
+      )
+      assert.deepEqual(closedStatements, [])
+
+      // Next valid cached query flushes the preserved Close('S', '_hpg_1')
+      const res = await client.query('SELECT $1::int4 AS b', [3])
+      assert.equal(res.rows[0]?.get('v'), 1)
+      assert.deepEqual(closedStatements, ['_hpg_1'])
     } finally {
       await client.close()
       await server.close()

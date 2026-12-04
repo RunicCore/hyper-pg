@@ -35,7 +35,7 @@ import {
   unknownToError,
 } from '../errors.ts'
 import { OID_TEXT_ARRAY } from '../types/oids.ts'
-import { TypeRegistry, type TypeCodec } from '../types/registry.ts'
+import { TypeRegistry, type ResolvedParam, type TypeCodec } from '../types/registry.ts'
 import { pgArray, type PgParam, type PgValue } from '../types/values.ts'
 import { WireDecoder } from '../wire/decoder.ts'
 import { WireWriteCursor, concatChunks } from '../wire/encoder.ts'
@@ -451,8 +451,9 @@ export class PgClient {
     config: PgClientConfig | ResolvedClientConfig,
     endpointIndex = 0,
     signal?: AbortSignal,
+    registry?: TypeRegistry,
   ): Promise<PgClient> {
-    const client = new PgClient(config)
+    const client = new PgClient(config, registry)
     await client.connect(endpointIndex, signal)
     return client
   }
@@ -1270,17 +1271,69 @@ export class PgClient {
     }
   }
 
-  private writePendingCloses(cursor: WireWriteCursor): void {
-    if (this.pendingCloseStatements.length === 0) {
-      return
+  private encodePendingCloses(cursor: WireWriteCursor): number {
+    const count = this.pendingCloseStatements.length
+    if (count === 0) {
+      return 0
     }
-    for (let i = 0; i < this.pendingCloseStatements.length; i++) {
+    for (let i = 0; i < count; i++) {
       const stmtName = this.pendingCloseStatements[i]
       if (stmtName !== undefined) {
         cursor.writeClose('S', stmtName)
       }
     }
-    this.pendingCloseStatements = []
+    return count
+  }
+
+  private clearPendingCloses(count: number): void {
+    if (count > 0) {
+      this.pendingCloseStatements.length = 0
+    }
+  }
+
+  private writePendingCloses(cursor: WireWriteCursor): void {
+    this.clearPendingCloses(this.encodePendingCloses(cursor))
+  }
+
+  private writeBindDirect(cached: CachedStatement, params: readonly PgParam[]): void {
+    const resolved: ResolvedParam[] = []
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i]
+      const targetOid = cached.paramOids[i] ?? 0
+      resolved.push(this.registry.resolveParam(p === undefined ? null : p, targetOid, true))
+    }
+    this.writeCursor.writeBindCustom(
+      '',
+      cached.name,
+      resolved.length,
+      (cursor) => {
+        for (let i = 0; i < resolved.length; i++) {
+          const r = resolved[i]
+          if (r === undefined) continue
+          switch (r.kind) {
+            case 'null':
+            case 'codec-text':
+            case 'plain-text':
+              cursor.writeInt16BE(0)
+              break
+            case 'codec-binary':
+            case 'bytes-binary':
+              cursor.writeInt16BE(1)
+              break
+            default:
+              assertNever(r)
+          }
+        }
+      },
+      (cursor) => {
+        for (let i = 0; i < resolved.length; i++) {
+          const r = resolved[i]
+          if (r === undefined) continue
+          this.registry.writeResolvedParamInto(cursor, r)
+        }
+      },
+      cached.resultFormats,
+    )
   }
 
   private flushWriteCursor(sock: Socket, copy = false): Promise<void> | undefined {
@@ -1395,15 +1448,22 @@ export class PgClient {
     const sock = this.ensureReady()
     const rowMode: PgRowMode = opts?.rowMode ?? 'both'
 
-    const inferredOids: number[] = []
-    for (let i = 0; i < params.length; i++) {
-      const p = params[i]
-      inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
-    }
-
     const cacheEnabled = this.preparedCache.enabled
-    const cacheKey = cacheEnabled ? buildStatementCacheKey(sql, inferredOids) : ''
-    const cached = cacheEnabled ? this.preparedCache.get(cacheKey) : undefined
+    let cached: CachedStatement | undefined = cacheEnabled
+      ? this.preparedCache.getFast(sql, params, this.registry)
+      : undefined
+    let inferredOids: number[] = []
+    let cacheKey = ''
+    if (cached === undefined) {
+      for (let i = 0; i < params.length; i++) {
+        const p = params[i]
+        inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
+      }
+      if (cacheEnabled) {
+        cacheKey = buildStatementCacheKey(sql, inferredOids)
+        cached = this.preparedCache.get(cacheKey)
+      }
+    }
 
     if (cached !== undefined) {
       // Cache hit: refresh formats/codecs if custom codecs were registered since cache warmup
@@ -1412,19 +1472,10 @@ export class PgClient {
       const cachedFormats = cached.resultFormats
       const cachedCodecs = cached.columnCodecs
 
-      const paramFormats: PgFormatCode[] = []
-      const paramBytes: (Uint8Array | null)[] = []
-      for (let i = 0; i < params.length; i++) {
-        const p = params[i]
-        const targetOid = cached.paramOids[i] ?? 0
-        const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, true)
-        paramFormats.push(encoded.format)
-        paramBytes.push(encoded.bytes)
-      }
-
       this.writeCursor.reset()
-      this.writePendingCloses(this.writeCursor)
-      this.writeCursor.writeBind('', cached.name, paramFormats, paramBytes, cachedFormats)
+      const closeCount = this.encodePendingCloses(this.writeCursor)
+      this.writeBindDirect(cached, params)
+      this.clearPendingCloses(closeCount)
       this.writeCursor.writeExecute('', 0)
       this.writeCursor.writeSync()
       const pending = this.flushWriteCursor(sock)
@@ -1512,7 +1563,7 @@ export class PgClient {
         })
       } catch (err) {
         if (err instanceof PgDatabaseError && err.code === PG_ERR_CACHED_PLAN_INVALIDATED) {
-          this.preparedCache.deleteByKey(cacheKey)
+          this.preparedCache.deleteByKey(cached.paramKey)
           this.pendingCloseStatements.push(cached.name)
           if (this._txStatus === 'I' && !isRetry) {
             return await this.executeExtendedOnce(sql, params, opts, true, 0, sink)
@@ -1639,6 +1690,7 @@ export class PgClient {
                 name: stmtName,
                 sql,
                 paramKey: cacheKey,
+                keyOids: inferredOids,
                 paramOids: describedParamOids,
                 fields,
                 resultFormats: computeResultFormats(fields, this.registry),
@@ -1876,15 +1928,19 @@ export class PgClient {
         const item = items[i]
         if (item === undefined) continue
         const params = item.params ?? []
-        const inferredOids: number[] = []
-        for (let j = 0; j < params.length; j++) {
-          const p = params[j]
-          inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
-        }
-
-        const cached = cacheEnabled
-          ? this.preparedCache.get(buildStatementCacheKey(item.sql, inferredOids))
+        let cached: CachedStatement | undefined = cacheEnabled
+          ? this.preparedCache.getFast(item.sql, params, this.registry)
           : undefined
+        const inferredOids: number[] = []
+        if (cached === undefined) {
+          for (let j = 0; j < params.length; j++) {
+            const p = params[j]
+            inferredOids.push(this.registry.inferParamOid(p === undefined ? null : p))
+          }
+          if (cacheEnabled) {
+            cached = this.preparedCache.get(buildStatementCacheKey(item.sql, inferredOids))
+          }
+        }
 
         if (cached !== undefined) {
           refreshCachedStatementCodecs(cached, this.registry)

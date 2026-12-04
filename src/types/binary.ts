@@ -528,12 +528,17 @@ export function decodeBoolBinary(bytes: Uint8Array): boolean {
   return decodeBoolBinaryAt(bytes, 0, bytes.length)
 }
 
-export function encodeBoolBinary(value: PgParam): Uint8Array {
+export function validateBoolBinaryParam(value: PgParam): boolean {
   if (typeof value !== 'boolean') {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `Expected boolean for bool binary parameter`)
   }
+  return value
+}
+
+export function encodeBoolBinary(value: PgParam): Uint8Array {
+  const b = validateBoolBinaryParam(value)
   const out = new Uint8Array(1)
-  out[0] = value ? 1 : 0
+  out[0] = b ? 1 : 0
   return out
 }
 
@@ -555,7 +560,7 @@ export function decodeInt2Binary(bytes: Uint8Array): number {
   return decodeInt2BinaryAt(bytes, 0, bytes.length)
 }
 
-export function encodeInt2Binary(value: PgParam): Uint8Array {
+export function validateInt2BinaryParam(value: PgParam): number {
   let n: number
   if (typeof value === 'number') {
     n = value
@@ -570,6 +575,11 @@ export function encodeInt2Binary(value: PgParam): Uint8Array {
   if (!Number.isInteger(n) || n < INT16_MIN || n > INT16_MAX) {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `int2 value out of range: ${n}`)
   }
+  return n
+}
+
+export function encodeInt2Binary(value: PgParam): Uint8Array {
+  const n = validateInt2BinaryParam(value)
   const out = new Uint8Array(2)
   writeInt16BE(out, 0, n)
   return out
@@ -589,7 +599,7 @@ export function decodeInt4Binary(bytes: Uint8Array): number {
   return decodeInt4BinaryAt(bytes, 0, bytes.length)
 }
 
-export function encodeInt4Binary(value: PgParam): Uint8Array {
+export function validateInt4BinaryParam(value: PgParam): number {
   let n: number
   if (typeof value === 'number') {
     n = value
@@ -604,6 +614,11 @@ export function encodeInt4Binary(value: PgParam): Uint8Array {
   if (!Number.isInteger(n) || n < INT32_MIN || n > INT32_MAX) {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `int4 value out of range: ${n}`)
   }
+  return n
+}
+
+export function encodeInt4Binary(value: PgParam): Uint8Array {
+  const n = validateInt4BinaryParam(value)
   const out = new Uint8Array(4)
   writeInt32BE(out, 0, n)
   return out
@@ -681,7 +696,7 @@ export function decodeInt8AsNumberBinary(bytes: Uint8Array): number {
   return int8BigIntToSafeNumber(readInt8CheckedAt(bytes, 0, bytes.length))
 }
 
-export function encodeInt8Binary(value: PgParam): Uint8Array {
+export function validateInt8BinaryParam(value: PgParam): bigint {
   let big: bigint
   if (typeof value === 'bigint') {
     big = value
@@ -696,6 +711,11 @@ export function encodeInt8Binary(value: PgParam): Uint8Array {
   if (big < INT64_MIN || big > INT64_MAX) {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, `int8 value out of range: ${big.toString()}`)
   }
+  return big
+}
+
+export function encodeInt8Binary(value: PgParam): Uint8Array {
+  const big = validateInt8BinaryParam(value)
   const out = new Uint8Array(8)
   writeInt64BE(out, 0, big)
   return out
@@ -736,13 +756,18 @@ export function decodeFloat4Binary(bytes: Uint8Array): number {
   return view.getFloat32(0, false)
 }
 
-export function encodeFloat4Binary(value: PgParam): Uint8Array {
+export function validateFloat4BinaryParam(value: PgParam): number {
   if (typeof value !== 'number') {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected number for float4 binary parameter')
   }
+  return value
+}
+
+export function encodeFloat4Binary(value: PgParam): Uint8Array {
+  const n = validateFloat4BinaryParam(value)
   const out = new Uint8Array(4)
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
-  view.setFloat32(0, value, false)
+  view.setFloat32(0, n, false)
   return out
 }
 
@@ -781,13 +806,18 @@ export function decodeFloat8Binary(bytes: Uint8Array): number {
   return view.getFloat64(0, false)
 }
 
-export function encodeFloat8Binary(value: PgParam): Uint8Array {
+export function validateFloat8BinaryParam(value: PgParam): number {
   if (typeof value !== 'number') {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected number for float8 binary parameter')
   }
+  return value
+}
+
+export function encodeFloat8Binary(value: PgParam): Uint8Array {
+  const n = validateFloat8BinaryParam(value)
   const out = new Uint8Array(8)
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength)
-  view.setFloat64(0, value, false)
+  view.setFloat64(0, n, false)
   return out
 }
 
@@ -1075,11 +1105,15 @@ export function decodeTextBinary(bytes: Uint8Array, decoder: Utf8Decoder): strin
   return decodeTextBinaryAt(bytes, 0, bytes.length, decoder)
 }
 
-export function encodeTextBinary(value: PgParam): Uint8Array {
+export function validateTextBinaryParam(value: PgParam): string {
   if (typeof value === 'string') {
-    return Buffer.from(value, 'utf8')
+    return value
   }
   throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected string for text binary parameter')
+}
+
+export function encodeTextBinary(value: PgParam): Uint8Array {
+  return Buffer.from(validateTextBinaryParam(value), 'utf8')
 }
 
 // ---------------------------------------------------------------------------

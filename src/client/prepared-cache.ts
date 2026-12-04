@@ -3,12 +3,14 @@
 
 import type { PreparedStatementsConfig } from '../config.ts'
 import type { TypeCodec, TypeRegistry } from '../types/registry.ts'
+import type { PgParam } from '../types/values.ts'
 import type { PgFieldDescription, PgFormatCode } from '../wire/messages.ts'
 
 export interface CachedStatement {
   readonly name: string
   readonly sql: string
   readonly paramKey: string
+  readonly keyOids: readonly number[]
   readonly paramOids: readonly number[]
   readonly fields: readonly PgFieldDescription[]
   resultFormats: readonly PgFormatCode[]
@@ -47,6 +49,8 @@ export function refreshCachedStatementCodecs(
 export class PreparedStatementCache {
   private readonly config: PreparedStatementsConfig
   private readonly entries = new Map<string, CachedStatement>()
+  private readonly bySqlFirst = new Map<string, CachedStatement>()
+  private mruKey: string | undefined = undefined
   private seq = 0
 
   constructor(config: PreparedStatementsConfig) {
@@ -78,10 +82,39 @@ export class PreparedStatementCache {
     if (existing === undefined) {
       return undefined
     }
-    // Promote hit to MRU
-    this.entries.delete(key)
-    this.entries.set(key, existing)
+    if (key !== this.mruKey) {
+      this.entries.delete(key)
+      this.entries.set(key, existing)
+      this.mruKey = key
+      this.bySqlFirst.set(existing.sql, existing)
+    }
     return existing
+  }
+
+  getFast(
+    sql: string,
+    params: readonly PgParam[],
+    registry: TypeRegistry,
+  ): CachedStatement | undefined {
+    if (this.config.kind !== 'lru') {
+      return undefined
+    }
+    const cand = this.bySqlFirst.get(sql)
+    if (cand === undefined || cand.keyOids.length !== params.length) {
+      return undefined
+    }
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i]
+      if (registry.inferParamOid(p === undefined ? null : p) !== cand.keyOids[i]) {
+        return undefined
+      }
+    }
+    if (cand.paramKey !== this.mruKey) {
+      this.entries.delete(cand.paramKey)
+      this.entries.set(cand.paramKey, cand)
+      this.mruKey = cand.paramKey
+    }
+    return cand
   }
 
   put(entry: CachedStatement): CachedStatement | undefined {
@@ -92,11 +125,21 @@ export class PreparedStatementCache {
       this.entries.delete(entry.paramKey)
     }
     this.entries.set(entry.paramKey, entry)
+    this.mruKey = entry.paramKey
+    this.bySqlFirst.set(entry.sql, entry)
     if (this.entries.size > this.config.max) {
       const oldest = this.entries.keys().next()
       if (!oldest.done) {
         const evicted = this.entries.get(oldest.value)
         this.entries.delete(oldest.value)
+        if (evicted !== undefined) {
+          if (this.mruKey === evicted.paramKey) {
+            this.mruKey = undefined
+          }
+          if (this.bySqlFirst.get(evicted.sql) === evicted) {
+            this.bySqlFirst.delete(evicted.sql)
+          }
+        }
         return evicted
       }
     }
@@ -107,11 +150,19 @@ export class PreparedStatementCache {
     const existing = this.entries.get(key)
     if (existing !== undefined) {
       this.entries.delete(key)
+      if (this.mruKey === key) {
+        this.mruKey = undefined
+      }
+      if (this.bySqlFirst.get(existing.sql) === existing) {
+        this.bySqlFirst.delete(existing.sql)
+      }
     }
     return existing
   }
 
   clear(): void {
     this.entries.clear()
+    this.bySqlFirst.clear()
+    this.mruKey = undefined
   }
 }
