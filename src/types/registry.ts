@@ -127,6 +127,7 @@ import {
   OID_UUID_ARRAY,
   OID_VARCHAR,
   OID_VARCHAR_ARRAY,
+  elementOidOfArray,
 } from './oids.ts'
 import {
   decodeBoolText,
@@ -150,7 +151,7 @@ import {
   encodeStringText,
   formatParamText,
 } from './text.ts'
-import { isPgParamArray, isPgTypedParam } from './values.ts'
+import { isPgInterval, isPgParamArray, isPgTypedParam } from './values.ts'
 import type { PgParam, PgTypedParam, PgValue } from './values.ts'
 
 export interface TypeCodec {
@@ -180,6 +181,79 @@ export type ResolvedParam =
   | { readonly kind: 'bytes-binary'; readonly value: Uint8Array }
   | { readonly kind: 'codec-text'; readonly oid: number; readonly codec: TypeCodec; readonly value: PgScalar }
   | { readonly kind: 'plain-text'; readonly value: PgScalar }
+
+function isBinaryCompatibleArrayElements(elemOid: number, arr: readonly PgParam[]): boolean {
+  for (let i = 0; i < arr.length; i++) {
+    const raw = arr[i]
+    if (raw === undefined || raw === null) continue
+    let cur: PgParam = raw
+    while (isPgTypedParam(cur)) {
+      cur = cur.value
+    }
+    if (cur === null) continue
+    if (isPgParamArray(cur)) {
+      if (!isBinaryCompatibleArrayElements(elemOid, cur)) {
+        return false
+      }
+    } else if (elemOid === OID_INTERVAL) {
+      if (!isPgInterval(cur) && typeof cur !== 'string') {
+        return false
+      }
+    } else if (!isBinaryCompatibleBuiltinValue(elemOid, cur)) {
+      return false
+    }
+  }
+  return true
+}
+
+function isBinaryCompatibleBuiltinValue(oid: number, value: PgScalar): boolean {
+  switch (oid) {
+    case OID_BOOL:
+      return typeof value === 'boolean'
+    case OID_INT2:
+    case OID_INT4:
+    case OID_OID:
+    case OID_INT8:
+      return typeof value === 'number' || typeof value === 'bigint'
+    case OID_FLOAT4:
+    case OID_FLOAT8:
+      return typeof value === 'number'
+    case OID_NUMERIC:
+      return typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint'
+    case OID_CHAR:
+    case OID_NAME:
+    case OID_TEXT:
+    case OID_BPCHAR:
+    case OID_VARCHAR:
+    case OID_JSON:
+    case OID_JSONB:
+    case OID_UUID:
+    case OID_INET:
+    case OID_CIDR:
+    case OID_TIME:
+    case OID_TIMETZ:
+      return typeof value === 'string'
+    case OID_BYTEA:
+      return value instanceof Uint8Array
+    case OID_DATE:
+    case OID_TIMESTAMP:
+      return typeof value === 'string' || value instanceof Date
+    case OID_TIMESTAMPTZ:
+      return typeof value === 'string' || value instanceof Date || typeof value === 'bigint'
+    case OID_INTERVAL:
+      return isPgInterval(value)
+    default: {
+      const elemOid = elementOidOfArray(oid)
+      if (elemOid === undefined) {
+        return true
+      }
+      if (!isPgParamArray(value)) {
+        return false
+      }
+      return isBinaryCompatibleArrayElements(elemOid, value)
+    }
+  }
+}
 
 function encodeDateText(value: PgParam): string {
   if (value instanceof Date) {
@@ -418,17 +492,23 @@ export class TypeRegistry {
     }
 
     const codec = oid !== 0 ? this.codecs.get(oid) : undefined
+    const isCustom = oid !== 0 && this.customOids.has(oid)
+    const compatibleBuiltin = isCustom || oid === 0 || isBinaryCompatibleBuiltinValue(oid, cur)
 
-    if (preferBinary && !(oid === OID_INTERVAL && typeof cur === 'string')) {
-      if (codec !== undefined && codec.encodeBinary !== undefined) {
+    if (preferBinary) {
+      if (codec !== undefined && codec.encodeBinary !== undefined && compatibleBuiltin) {
         return { kind: 'codec-binary', oid, codec, value: cur }
       }
-      if (cur instanceof Uint8Array) {
+      if (cur instanceof Uint8Array && (oid === 0 || oid === OID_BYTEA)) {
         return { kind: 'bytes-binary', value: cur }
       }
     }
 
-    if (codec !== undefined && codec.encodeText !== undefined) {
+    if (
+      codec !== undefined &&
+      codec.encodeText !== undefined &&
+      (compatibleBuiltin || (oid === OID_INTERVAL && typeof cur === 'string'))
+    ) {
       return { kind: 'codec-text', oid, codec, value: cur }
     }
     return { kind: 'plain-text', value: cur }

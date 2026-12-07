@@ -8,6 +8,7 @@ import {
   PG_ERR_MALFORMED_VALUE,
   pgProtocolError,
 } from '../errors.ts'
+import { validateNoNul } from '../ident.ts'
 import { copyBytes, createUtf8Decoder, utf8Text, type Utf8Decoder } from './utf8.ts'
 import { isPgInterval, isPgParamArray, isPgTypedParam } from './values.ts'
 import type { PgInterval, PgParam, PgTimestampValue, PgValue } from './values.ts'
@@ -1107,6 +1108,7 @@ export function decodeTextBinary(bytes: Uint8Array, decoder: Utf8Decoder): strin
 
 export function validateTextBinaryParam(value: PgParam): string {
   if (typeof value === 'string') {
+    validateNoNul(value, 'text parameter')
     return value
   }
   throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected string for text binary parameter')
@@ -1162,6 +1164,7 @@ export function encodeJsonbBinary(value: PgParam): Uint8Array {
   if (typeof value !== 'string') {
     throw pgProtocolError(PG_ERR_MALFORMED_VALUE, 'Expected JSON string for jsonb binary parameter')
   }
+  validateNoNul(value, 'jsonb parameter')
   const utf8 = Buffer.from(value, 'utf8')
   const out = new Uint8Array(1 + utf8.length)
   out[0] = 1

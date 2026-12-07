@@ -162,6 +162,12 @@ export interface PgSqlDb extends AsyncDisposable {
     params: readonly SqlValue[],
     options?: SqlQueryOptions,
   ): Promise<SqlRunResult>
+  forEachRow(
+    q: SqlQuery,
+    params: readonly SqlValue[],
+    onRow: (row: readonly SqlOutput[]) => void,
+    options?: SqlQueryOptions,
+  ): Promise<void>
   transaction<T>(
     body: (tx: PgSqlDb) => Promise<T>,
     options?: SqlQueryOptions,
@@ -753,6 +759,29 @@ class TransactionSqlDb implements PgSqlDb {
     this.assertActive()
     const res = await this.tx.query(q.text, toPgParams(params), sqlOptsToQueryOptions(options))
     return extractRunResult(q, res)
+  }
+
+  async forEachRow(
+    q: SqlQuery,
+    params: readonly SqlValue[],
+    onRow: (row: readonly SqlOutput[]) => void,
+    options?: SqlQueryOptions,
+  ): Promise<void> {
+    this.assertActive()
+    const scratchOut: SqlOutput[] = []
+    await this.tx.forEachRow(
+      q.text,
+      toPgParams(params),
+      (row: readonly PgValue[]): void => {
+        scratchOut.length = row.length
+        for (let i = 0; i < row.length; i++) {
+          const cell = row[i]
+          scratchOut[i] = cell === undefined ? null : normalizeCell(cell)
+        }
+        onRow(scratchOut)
+      },
+      sqlOptsToQueryOptions(options),
+    )
   }
 
   transaction<T>(

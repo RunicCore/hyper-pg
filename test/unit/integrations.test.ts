@@ -799,7 +799,7 @@ describe('PgSqlDriver & createHyperSqlCompatClient', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 5. Core boundary test (pay only for what you reach, F-262)
+// 5. Core & SQL boundary test (pay only for what you reach)
 // ---------------------------------------------------------------------------
 
 function extractModuleSpecifiers(source: string): string[] {
@@ -826,13 +826,16 @@ function extractModuleSpecifiers(source: string): string[] {
   return specs
 }
 
-describe('Core module boundary (F-262)', () => {
-  it('src/index.ts dependency graph imports ZERO @hyperts/threads, @hyperts/di, or @hyperts/schema', () => {
+describe('Core & SQL module boundary', () => {
+  it('src/index.ts and src/sql-driver.ts dependency graphs import ZERO @hyperts/*, @exprtlabs/*, or node:* modules', () => {
     const here = dirname(fileURLToPath(import.meta.url))
-    const entry = resolve(here, '../../src/index.ts')
+    const entries = [
+      resolve(here, '../../src/index.ts'),
+      resolve(here, '../../src/sql-driver.ts'),
+    ]
     const visited = new Set<string>()
-    const queue: string[] = [entry]
-    const forbidden = ['@hyperts/threads', '@hyperts/di', '@hyperts/schema']
+    const queue: string[] = [...entries]
+    const forbiddenPrefixes = ['@hyperts/', '@exprtlabs/', 'node:']
 
     while (queue.length > 0) {
       const file = queue.shift()
@@ -844,10 +847,10 @@ describe('Core module boundary (F-262)', () => {
       for (let i = 0; i < specs.length; i++) {
         const spec = specs[i]
         if (spec === undefined) continue
-        for (let k = 0; k < forbidden.length; k++) {
-          const bad = forbidden[k]
-          if (bad !== undefined && (spec === bad || spec.startsWith(`${bad}/`))) {
-            assert.fail(`Core file ${file} must not import optional package '${spec}'`)
+        for (let k = 0; k < forbiddenPrefixes.length; k++) {
+          const badPrefix = forbiddenPrefixes[k]
+          if (badPrefix !== undefined && spec.startsWith(badPrefix)) {
+            assert.fail(`Core/SQL file ${file} must not import '${spec}'`)
           }
         }
         if (spec.startsWith('./') || spec.startsWith('../')) {
@@ -859,6 +862,6 @@ describe('Core module boundary (F-262)', () => {
       }
     }
 
-    assert.ok(visited.size >= 15, `expected to walk core graph, visited ${visited.size} files`)
+    assert.ok(visited.size >= 15, `expected to walk core+sql graph, visited ${visited.size} files`)
   })
 })

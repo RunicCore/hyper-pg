@@ -32,7 +32,7 @@ import {
   type TransactionRetryOptions,
 } from '../features/transaction.ts'
 import { TypeRegistry } from '../types/registry.ts'
-import type { PgParam } from '../types/values.ts'
+import type { PgParam, PgValue } from '../types/values.ts'
 import { connectWithHa, type HostConnector } from './ha.ts'
 
 export interface AcquireOptions {
@@ -247,6 +247,22 @@ export class PgPool {
     const borrowed = await this.acquire(acquireOpts)
     try {
       return await borrowed.client.query(sql, params, opts)
+    } finally {
+      borrowed.release()
+    }
+  }
+
+  async forEachRow(
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ): Promise<void> {
+    const acquireOpts: AcquireOptions | undefined =
+      opts?.signal !== undefined ? { signal: opts.signal } : undefined
+    const borrowed = await this.acquire(acquireOpts)
+    try {
+      await borrowed.client.forEachRow(sql, params, onRow, opts)
     } finally {
       borrowed.release()
     }
@@ -576,6 +592,7 @@ export class PgPool {
       pool.sweepDueAtMs = 0
       pool.runSweep()
     }, delayMs)
+    this.sweepTimer.unref()
   }
 
   private nextRetirableDueMs(): number | undefined {

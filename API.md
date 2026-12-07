@@ -106,13 +106,14 @@ await client.registerTypes(['order_status'])
 await client.close()
 ```
 
-### `PgClient` Properties, Events & Wire Encoding
+### `PgClient` Properties, Events, Exclusive Sessions & Wire Encoding
 
 - `client.txStatus`: `'I' | 'T' | 'E'` (idle, in transaction, failed transaction)
 - `client.backendPid` / `client.backendSecretKey`: server cancellation credentials
 - `client.isConnected` / `client.isClosed`
 - `client.parameterStatuses` / `client.getParameterStatus(name)`
 - `client.onNotice(listener)`, `client.onNotification(listener)`, `client.onError(listener)` (each returns an unsubscribe function)
+- `client.acquireExclusiveSession()` / `client.withExclusiveSession(fn)`: exclusive FIFO session (`PgExclusiveSession`) exposing `query`, `forEachRow`, `simple`, `pipeline`, raw frame I/O, and cancellation.
 - `client.sendCancelRequest()`, `client.clearPreparedCache()`, `client.destroy(err?)`, `client[Symbol.asyncDispose]()` (idempotent `await using` support)
 - Internal hot-path writes use a reusable `WireWriteCursor` (`TextEncoder.encodeInto` into a growing scratch `Uint8Array`), and wire C-string / PG text-array scans use `#simd` (`U8x16.findByte` via `@hyperts/simd` on HyperTS native and scalar fallback on Node 24).
 
@@ -137,6 +138,15 @@ const pool = new PgPool({
 
 await pool.warmup()
 console.log(pool.stats) // { total, idle, active, waiting, closed }
+
+// Convenience methods acquire, execute, and release automatically:
+await pool.query('SELECT $1::int4 AS n', [1])
+await pool.forEachRow('SELECT id, name FROM users', [], (row) => {
+  console.log(row[0], row[1])
+})
+await pool.simple('SELECT 1; SELECT 2;')
+await pool.pipeline([{ sql: 'SELECT 1' }, { sql: 'SELECT 2' }])
+await pool.registerTypes(['order_status'])
 
 const borrowed = await pool.acquire({ timeoutMs: 2_000 })
 try {
@@ -167,7 +177,7 @@ Each `PgPool` instance owns a single realm-local `TypeRegistry` (configured with
 
 Exported from `hyper-pg`: `PgTransaction`, `runTransaction`, `runTransactionWithRetry`, `buildBeginSql`, `isRetryableTxError`.
 
-`PgTransaction` implements `commit()`, `rollback()`, and idempotent `[Symbol.asyncDispose]()` (rolling back automatically if still active on scope exit, or resolving cleanly if already committed/rolled back).
+`PgTransaction` exposes `query()`, `forEachRow()`, `simple()`, `pipeline()`, `cursor()`, `copyIn()`, `copyOut()`, `savepoint()`, `commit()`, `rollback()`, and idempotent `[Symbol.asyncDispose]()` (rolling back automatically if still active on scope exit, or resolving cleanly if already committed/rolled back).
 
 ```ts
 import { PgClient, runTransaction, runTransactionWithRetry } from 'hyper-pg'
@@ -334,9 +344,12 @@ await db.forEachRow(qUser, [1n], (row) => {
   console.log(row[0], row[1])
 })
 
-// Scoped transaction (with nested savepoints)
+// Scoped transaction (with nested savepoints and symmetric forEachRow)
 await db.transaction(async (tx) => {
   await tx.run(qUpdate, [1n])
+  await tx.forEachRow(qUser, [1n], (row) => {
+    console.log(row[0], row[1])
+  })
 })
 
 // Manual transaction handle (auto-rolls back on scope exit if uncommitted)
@@ -416,6 +429,7 @@ const server = await serve({ port: 8080, realms: 4 }, async () => {
 ```
 
 - `PgRealmHandle.pool()` lazily constructs `PgPool` on first access inside each realm (zero I/O in `realmLocal` `make`) and throws `PgConnectionError (1005)` after disposal.
+- Convenience methods `query()`, `forEachRow()`, `simple()`, `pipeline()`, and `queryScalar()` delegate directly to `this.pool()`.
 - `PgRealmHandle[Symbol.asyncDispose]()` calls `close()` automatically on realm shutdown.
 
 ## 11. Optional Subpath: `hyper-pg/di` *(Requires `@hyperts/di`)*

@@ -4,5 +4,6 @@ dist/
 .cache/
 .worktrees/
 .desktop-worker/
+.devcenter/
 AGENTS.local.md
 .DS_Store

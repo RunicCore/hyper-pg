@@ -659,7 +659,7 @@ export function encodeIntervalText(value: PgParam): string {
   }
   if (value.microseconds !== 0n || parts.length === 0) {
     // Use local BigInt literals rather than module-level BigInt constants so this
-    // function stays strict multi-realm safe (threads:module-state-realm).
+    // function stays strict multi-realm safe.
     const neg = value.microseconds < 0n
     const abs = neg ? -value.microseconds : value.microseconds
     let hStr: string
