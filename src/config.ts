@@ -155,11 +155,7 @@ function hexDigitValue(code: number): number {
   return -1
 }
 
-interface DecoderBox {
-  value: { decode(input: Uint8Array): string } | undefined
-}
-
-function percentDecode(raw: string, label: string, decoderBox: DecoderBox): string {
+function percentDecode(raw: string, label: string): string {
   if (raw.indexOf('%') === -1) {
     return raw
   }
@@ -204,7 +200,6 @@ function percentDecode(raw: string, label: string, decoderBox: DecoderBox): stri
       i = end
     }
   }
-  void decoderBox
   return Buffer.from(bytes).toString('utf8')
 }
 
@@ -272,7 +267,7 @@ function splitCommaRespectingBrackets(input: string): string[] {
   return parts
 }
 
-function parseAuthorityHostEntry(entry: string, decoderBox: DecoderBox): PgHostEndpoint {
+function parseAuthorityHostEntry(entry: string): PgHostEndpoint {
   if (entry.length === 0) {
     return { kind: 'tcp', host: DEFAULT_HOST, port: DEFAULT_PORT }
   }
@@ -282,7 +277,7 @@ function parseAuthorityHostEntry(entry: string, decoderBox: DecoderBox): PgHostE
     if (closeIdx === -1) {
       throw pgConnectionError(PG_ERR_INVALID_CONFIG, `Unterminated IPv6 host literal: ${entry}`)
     }
-    const host = percentDecode(entry.slice(1, closeIdx), 'host', decoderBox)
+    const host = percentDecode(entry.slice(1, closeIdx), 'host')
     if (host.length === 0) {
       throw pgConnectionError(PG_ERR_INVALID_CONFIG, 'Empty IPv6 host literal')
     }
@@ -310,7 +305,7 @@ function parseAuthorityHostEntry(entry: string, decoderBox: DecoderBox): PgHostE
       port = parsePortString(rawPort)
     }
   }
-  const decodedHost = percentDecode(rawHost, 'host', decoderBox)
+  const decodedHost = percentDecode(rawHost, 'host')
   if (decodedHost.startsWith('/')) {
     return { kind: 'unix', path: decodedHost }
   }
@@ -368,7 +363,6 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
       : ''
   const queryPart = queryIdx === -1 ? '' : rawUrl.slice(queryIdx + 1)
 
-  const decoderBox: DecoderBox = { value: undefined }
   let user: string | undefined = undefined
   let password: string | undefined = undefined
   let hostListStr = authority
@@ -380,15 +374,15 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
     const colonIdx = userInfo.indexOf(':')
     if (colonIdx === -1) {
       if (userInfo.length > 0) {
-        user = percentDecode(userInfo, 'user', decoderBox)
+        user = percentDecode(userInfo, 'user')
       }
     } else {
       const rawUser = userInfo.slice(0, colonIdx)
       const rawPass = userInfo.slice(colonIdx + 1)
       if (rawUser.length > 0) {
-        user = percentDecode(rawUser, 'user', decoderBox)
+        user = percentDecode(rawUser, 'user')
       }
-      password = percentDecode(rawPass, 'password', decoderBox)
+      password = percentDecode(rawPass, 'password')
     }
   }
 
@@ -398,13 +392,13 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
     for (let i = 0; i < rawEntries.length; i++) {
       const entry = rawEntries[i]
       if (entry !== undefined) {
-        hosts.push(parseAuthorityHostEntry(entry, decoderBox))
+        hosts.push(parseAuthorityHostEntry(entry))
       }
     }
   }
 
   let database: string | undefined =
-    pathPart.length > 0 ? percentDecode(pathPart, 'database', decoderBox) : undefined
+    pathPart.length > 0 ? percentDecode(pathPart, 'database') : undefined
 
   let sslMode: 'disable' | 'prefer' | 'require' | 'verify-ca' | 'verify-full' | undefined =
     undefined
@@ -427,8 +421,8 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
         const eqIdx = pair.indexOf('=')
         const rawKey = eqIdx === -1 ? pair : pair.slice(0, eqIdx)
         const rawVal = eqIdx === -1 ? '' : pair.slice(eqIdx + 1)
-        const key = percentDecode(rawKey, 'query key', decoderBox)
-        const val = percentDecode(rawVal, 'query value', decoderBox)
+        const key = percentDecode(rawKey, 'query key')
+        const val = percentDecode(rawVal, 'query value')
 
         switch (key) {
           case 'host':
@@ -544,6 +538,15 @@ export function parseConnectionUrl(rawUrl: string): ParsedConnectionUrl {
               : (queryPorts[i] ?? DEFAULT_PORT)
         if (h.startsWith('/')) {
           nextHosts.push({ kind: 'unix', path: h })
+        } else if (h.length > 0 && h.charCodeAt(0) === 91) {
+          if (h.charCodeAt(h.length - 1) !== 93) {
+            throw pgConnectionError(PG_ERR_INVALID_CONFIG, `Unterminated IPv6 host literal: ${h}`)
+          }
+          const inner = h.slice(1, h.length - 1)
+          if (inner.length === 0) {
+            throw pgConnectionError(PG_ERR_INVALID_CONFIG, 'Empty IPv6 host literal')
+          }
+          nextHosts.push({ kind: 'tcp', host: inner, port: p })
         } else {
           nextHosts.push({ kind: 'tcp', host: h.length > 0 ? h : DEFAULT_HOST, port: p })
         }

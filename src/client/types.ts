@@ -65,6 +65,12 @@ export interface PgExclusiveSession {
   readonly registry: TypeRegistry
   readonly config: ResolvedClientConfig
   query(sql: string, params?: readonly PgParam[], opts?: QueryOptions): Promise<QueryResult>
+  forEachRow(
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ): Promise<void>
   simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]>
   pipeline(items: readonly PipelineItem[], opts?: QueryOptions): Promise<readonly PipelineItemResult[]>
   writeFrames(chunks: readonly Uint8Array[]): Promise<void>

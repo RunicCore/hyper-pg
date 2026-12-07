@@ -20,7 +20,7 @@ import {
   pgProtocolError,
   pgTimeoutError,
 } from '../errors.ts'
-import type { PgParam } from '../types/values.ts'
+import type { PgParam, PgValue } from '../types/values.ts'
 import type { PgTxStatus } from '../wire/messages.ts'
 import {
   copyInOnSession,
@@ -192,6 +192,16 @@ export class PgTransaction {
   ): Promise<QueryResult> {
     this.assertActive()
     return await this.session.query(sql, params, opts)
+  }
+
+  async forEachRow(
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ): Promise<void> {
+    this.assertActive()
+    await this.session.forEachRow(sql, params, onRow, opts)
   }
 
   async simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {

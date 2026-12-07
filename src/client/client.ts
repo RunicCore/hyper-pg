@@ -142,6 +142,11 @@ interface MessageWaiter {
   readonly cleanup: () => void
 }
 
+interface QueueWaiter {
+  readonly wake: () => void
+  readonly reject: (err: Error) => void
+}
+
 interface PipelineItemPlan {
   readonly cached: boolean
   readonly fields: readonly PgFieldDescription[]
@@ -265,6 +270,12 @@ class ClientExclusiveSession implements PgExclusiveSession {
     params?: readonly PgParam[],
     opts?: QueryOptions,
   ) => Promise<QueryResult>
+  private readonly forEachRowFn: (
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ) => Promise<void>
   private readonly simpleFn: (
     sql: string,
     opts?: QueryOptions,
@@ -291,6 +302,12 @@ class ClientExclusiveSession implements PgExclusiveSession {
       params?: readonly PgParam[],
       opts?: QueryOptions,
     ) => Promise<QueryResult>,
+    forEachRowFn: (
+      sql: string,
+      params: readonly PgParam[] | undefined,
+      onRow: (row: readonly PgValue[]) => void,
+      opts?: QueryOptions,
+    ) => Promise<void>,
     simpleFn: (
       sql: string,
       opts?: QueryOptions,
@@ -312,6 +329,7 @@ class ClientExclusiveSession implements PgExclusiveSession {
     this.registry = registry
     this.config = config
     this.queryFn = queryFn
+    this.forEachRowFn = forEachRowFn
     this.simpleFn = simpleFn
     this.pipelineFn = pipelineFn
     this.writeFramesFn = writeFramesFn
@@ -334,6 +352,15 @@ class ClientExclusiveSession implements PgExclusiveSession {
     opts?: QueryOptions,
   ): Promise<QueryResult> {
     return this.queryFn(sql, params, opts)
+  }
+
+  forEachRow(
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ): Promise<void> {
+    return this.forEachRowFn(sql, params, onRow, opts)
   }
 
   simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
@@ -402,7 +429,7 @@ export class PgClient {
   private activeReject: ((err: Error) => void) | undefined = undefined
   private pendingCloseStatements: string[] = []
   private queueInFlight = false
-  private queueWaiters: (() => void)[] = []
+  private queueWaiters: QueueWaiter[] = []
   private queueWaiterHead = 0
   private queueDrainPromise: Promise<void> | undefined = undefined
   private queueDrainResolve: (() => void) | undefined = undefined
@@ -914,6 +941,12 @@ export class PgClient {
         this.registry,
         this.config,
         (sql, params, opts) => this.executeQueryDirect(sql, params ?? [], opts, { kind: 'collect' }),
+        (sql, params, onRow, opts) =>
+          this.executeQueryDirect(sql, params ?? [], opts, {
+            kind: 'each',
+            onRow,
+            scratch: [],
+          }).then(noopVoid),
         (sql, opts) => this.executeSimpleDirect(sql, opts),
         (items, opts) => this.executePipelineDirect(items, opts),
         (chunks) => this.writeFrames(chunks),
@@ -1053,6 +1086,7 @@ export class PgClient {
       this.fatalError = reason
     }
     this.rejectPendingWaiter(this.fatalError)
+    this.abortQueue(this.fatalError)
 
     const sock = this.socket
     if (sock !== undefined) {
@@ -1114,11 +1148,14 @@ export class PgClient {
     if (fast !== 0) {
       return fast
     }
-    return new Promise<number>((resolve) => {
-      this.queueWaiters.push(() => {
-        const ticket = ++this.queueTicketSeq
-        this.activeQueueTicket = ticket
-        resolve(ticket)
+    return new Promise<number>((resolve, reject) => {
+      this.queueWaiters.push({
+        wake: (): void => {
+          const ticket = ++this.queueTicketSeq
+          this.activeQueueTicket = ticket
+          resolve(ticket)
+        },
+        reject,
       })
     })
   }
@@ -1127,7 +1164,7 @@ export class PgClient {
     if (this.activeQueueTicket !== ticket) return
     this.activeQueueTicket = 0
     if (this.queueWaiterHead < this.queueWaiters.length) {
-      const wake = this.queueWaiters[this.queueWaiterHead]
+      const waiter = this.queueWaiters[this.queueWaiterHead]
       this.queueWaiterHead += 1
       if (this.queueWaiterHead >= this.queueWaiters.length) {
         this.queueWaiters = []
@@ -1139,12 +1176,33 @@ export class PgClient {
         this.queueWaiters = this.queueWaiters.slice(this.queueWaiterHead)
         this.queueWaiterHead = 0
       }
-      if (wake !== undefined) {
-        wake()
+      if (waiter !== undefined) {
+        waiter.wake()
         return
       }
     }
     this.queueInFlight = false
+    const drainResolve = this.queueDrainResolve
+    if (drainResolve !== undefined) {
+      this.queueDrainResolve = undefined
+      this.queueDrainPromise = undefined
+      drainResolve()
+    }
+  }
+
+  private abortQueue(err: Error): void {
+    this.activeQueueTicket = 0
+    this.queueInFlight = false
+    const waiters = this.queueWaiters
+    const head = this.queueWaiterHead
+    this.queueWaiters = []
+    this.queueWaiterHead = 0
+    for (let i = head; i < waiters.length; i++) {
+      const waiter = waiters[i]
+      if (waiter !== undefined) {
+        waiter.reject(err)
+      }
+    }
     const drainResolve = this.queueDrainResolve
     if (drainResolve !== undefined) {
       this.queueDrainResolve = undefined
@@ -1295,16 +1353,14 @@ export class PgClient {
     this.clearPendingCloses(this.encodePendingCloses(cursor))
   }
 
-  private writeBindDirect(cached: CachedStatement, params: readonly PgParam[]): void {
-    const resolved: ResolvedParam[] = []
-    for (let i = 0; i < params.length; i++) {
-      const p = params[i]
-      const targetOid = cached.paramOids[i] ?? 0
-      resolved.push(this.registry.resolveParam(p === undefined ? null : p, targetOid, true))
-    }
+  private writeBindResolved(
+    stmtName: string,
+    resolved: readonly ResolvedParam[],
+    resultFormats: readonly PgFormatCode[],
+  ): void {
     this.writeCursor.writeBindCustom(
       '',
-      cached.name,
+      stmtName,
       resolved.length,
       (cursor) => {
         for (let i = 0; i < resolved.length; i++) {
@@ -1332,8 +1388,24 @@ export class PgClient {
           this.registry.writeResolvedParamInto(cursor, r)
         }
       },
-      cached.resultFormats,
+      resultFormats,
     )
+  }
+
+  private writeBindDirect(
+    stmtName: string,
+    params: readonly PgParam[],
+    paramOids: readonly number[],
+    resultFormats: readonly PgFormatCode[],
+    preferBinary: boolean,
+  ): void {
+    const resolved: ResolvedParam[] = []
+    for (let i = 0; i < params.length; i++) {
+      const p = params[i]
+      const targetOid = paramOids[i] ?? 0
+      resolved.push(this.registry.resolveParam(p === undefined ? null : p, targetOid, preferBinary))
+    }
+    this.writeBindResolved(stmtName, resolved, resultFormats)
   }
 
   private flushWriteCursor(sock: Socket, copy = false): Promise<void> | undefined {
@@ -1474,7 +1546,7 @@ export class PgClient {
 
       this.writeCursor.reset()
       const closeCount = this.encodePendingCloses(this.writeCursor)
-      this.writeBindDirect(cached, params)
+      this.writeBindDirect(cached.name, params, cached.paramOids, cached.resultFormats, true)
       this.clearPendingCloses(closeCount)
       this.writeCursor.writeExecute('', 0)
       this.writeCursor.writeSync()
@@ -1911,16 +1983,14 @@ export class PgClient {
         | {
             readonly cached: true
             readonly stmtName: string
-            readonly paramFormats: readonly PgFormatCode[]
-            readonly paramBytes: readonly (Uint8Array | null)[]
+            readonly resolved: readonly ResolvedParam[]
             readonly resultFormats: readonly PgFormatCode[]
           }
         | {
             readonly cached: false
             readonly sql: string
             readonly inferredOids: readonly number[]
-            readonly paramFormats: readonly PgFormatCode[]
-            readonly paramBytes: readonly (Uint8Array | null)[]
+            readonly resolved: readonly ResolvedParam[]
           }
       )[] = []
 
@@ -1944,14 +2014,11 @@ export class PgClient {
 
         if (cached !== undefined) {
           refreshCachedStatementCodecs(cached, this.registry)
-          const paramFormats: PgFormatCode[] = []
-          const paramBytes: (Uint8Array | null)[] = []
+          const resolved: ResolvedParam[] = []
           for (let j = 0; j < params.length; j++) {
             const p = params[j]
             const targetOid = cached.paramOids[j] ?? 0
-            const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, true)
-            paramFormats.push(encoded.format)
-            paramBytes.push(encoded.bytes)
+            resolved.push(this.registry.resolveParam(p === undefined ? null : p, targetOid, true))
           }
           plans.push({
             cached: true,
@@ -1962,20 +2029,16 @@ export class PgClient {
           writeSpecs.push({
             cached: true,
             stmtName: cached.name,
-            paramFormats,
-            paramBytes,
+            resolved,
             resultFormats: cached.resultFormats,
           })
         } else {
           // Unnamed statement + safe text format so mid-pipeline failure never pollutes LRU
-          const paramFormats: PgFormatCode[] = []
-          const paramBytes: (Uint8Array | null)[] = []
+          const resolved: ResolvedParam[] = []
           for (let j = 0; j < params.length; j++) {
             const p = params[j]
             const targetOid = inferredOids[j] ?? 0
-            const encoded = this.registry.encodeParam(p === undefined ? null : p, targetOid, false)
-            paramFormats.push(encoded.format)
-            paramBytes.push(encoded.bytes)
+            resolved.push(this.registry.resolveParam(p === undefined ? null : p, targetOid, false))
           }
           plans.push({
             cached: false,
@@ -1987,17 +2050,16 @@ export class PgClient {
             cached: false,
             sql: item.sql,
             inferredOids,
-            paramFormats,
-            paramBytes,
+            resolved,
           })
         }
       }
 
-      // Start reading backend responses CONCURRENTLY before writing to prevent TCP deadlock
-      const readPromise = this.readPipelineResponses(plans, rowMode)
+      // Start reading backend responses CONCURRENTLY before the first flush to prevent TCP deadlock
+      let readPromise: Promise<readonly PipelineItemResult[]> | undefined = undefined
 
       this.writeCursor.reset()
-      this.writePendingCloses(this.writeCursor)
+      let pendingCloseCount = this.encodePendingCloses(this.writeCursor)
       let itemsInBatch = 0
 
       let writeErr: unknown = undefined
@@ -2006,18 +2068,12 @@ export class PgClient {
           const spec = writeSpecs[i]
           if (spec === undefined) continue
           if (spec.cached) {
-            this.writeCursor.writeBind(
-              '',
-              spec.stmtName,
-              spec.paramFormats,
-              spec.paramBytes,
-              spec.resultFormats,
-            )
+            this.writeBindResolved(spec.stmtName, spec.resolved, spec.resultFormats)
             this.writeCursor.writeExecute('', 0)
           } else {
             this.writeCursor.writeParse('', spec.sql, spec.inferredOids)
             this.writeCursor.writeDescribe('S', '')
-            this.writeCursor.writeBind('', '', spec.paramFormats, spec.paramBytes, [0])
+            this.writeBindResolved('', spec.resolved, [0])
             this.writeCursor.writeExecute('', 0)
           }
           itemsInBatch += 1
@@ -2025,6 +2081,11 @@ export class PgClient {
           const isLast = i === writeSpecs.length - 1
           if (isLast) {
             this.writeCursor.writeSync()
+            this.clearPendingCloses(pendingCloseCount)
+            pendingCloseCount = 0
+            if (readPromise === undefined) {
+              readPromise = this.readPipelineResponses(plans, rowMode)
+            }
             const pending = this.flushWriteCursor(sock)
             if (pending !== undefined) await pending
             itemsInBatch = 0
@@ -2033,6 +2094,11 @@ export class PgClient {
             this.writeCursor.length >= PIPELINE_FLUSH_BATCH_BYTES
           ) {
             this.writeCursor.writeFlush()
+            this.clearPendingCloses(pendingCloseCount)
+            pendingCloseCount = 0
+            if (readPromise === undefined) {
+              readPromise = this.readPipelineResponses(plans, rowMode)
+            }
             const pending = this.flushWriteCursor(sock, true)
             if (pending !== undefined) await pending
             itemsInBatch = 0
@@ -2045,15 +2111,27 @@ export class PgClient {
       }
 
       if (writeErr !== undefined) {
-        try {
-          await readPromise
-        } catch {
-          // Prefer the originating write error
+        if (readPromise !== undefined) {
+          try {
+            if (!this.closed && this.socket !== undefined && !this.socket.destroyed) {
+              this.writeCursor.reset()
+              this.writeCursor.writeSync()
+              const syncPending = this.flushWriteCursor(sock)
+              if (syncPending !== undefined) await syncPending
+            }
+          } catch {
+            // Best-effort Sync so server terminates partial pipeline
+          }
+          try {
+            await readPromise
+          } catch {
+            // Prefer the originating write error
+          }
         }
         throw writeErr
       }
 
-      return await readPromise
+      return readPromise !== undefined ? await readPromise : []
     } catch (err) {
       if (cancel !== undefined) return cancel.rethrow(err)
       throw err
@@ -2376,24 +2454,16 @@ export class PgClient {
                       const snapFormats = resultFormats
                       const snapCodecs = columnCodecs
                       const rowMode: PgRowMode = execOpts?.rowMode ?? 'both'
-                      const pList = execParams ?? []
-                      const paramFormats: PgFormatCode[] = []
-                      const paramBytes: (Uint8Array | null)[] = []
-                      for (let i = 0; i < pList.length; i++) {
-                        const p = pList[i]
-                        const targetOid = describedParamOids[i] ?? 0
-                        const encoded = owner.registry.encodeParam(
-                          p === undefined ? null : p,
-                          targetOid,
-                          true,
-                        )
-                        paramFormats.push(encoded.format)
-                        paramBytes.push(encoded.bytes)
-                      }
-
                       owner.writeCursor.reset()
-                      owner.writePendingCloses(owner.writeCursor)
-                      owner.writeCursor.writeBind('', stmtName, paramFormats, paramBytes, snapFormats)
+                      const closeCount = owner.encodePendingCloses(owner.writeCursor)
+                      owner.writeBindDirect(
+                        stmtName,
+                        execParams ?? [],
+                        describedParamOids,
+                        snapFormats,
+                        true,
+                      )
+                      owner.clearPendingCloses(closeCount)
                       owner.writeCursor.writeExecute('', 0)
                       owner.writeCursor.writeSync()
                       const pending = owner.flushWriteCursor(activeSock)
@@ -3056,6 +3126,7 @@ export class PgClient {
         }
       }
     }
+    this.abortQueue(this.fatalError)
 
     const sock = this.socket
     if (sock !== undefined) {

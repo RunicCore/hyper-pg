@@ -1,18 +1,18 @@
 # hyper-pg
 
-Full-featured PostgreSQL wire protocol v3.0 client written in strict TypeScript for **HyperTS native** and **Node.js 24+**. Zero `libpq` C dependency, zero third-party runtime packages, zero module-level heap state in core, and pay-only-for-what-you-reach optional subpaths (`./realms`, `./di`, `./schema`).
+Full-featured PostgreSQL wire protocol v3.0 client written in strict TypeScript for **HyperTS native** and **Node.js 24+**. Zero `libpq` C dependency, zero third-party runtime packages, zero module-level heap state in core, a standalone `hyper-pg/sql` adapter (`createPgSqlDb` / `PgSqlDatabase`), and pay-only-for-what-you-reach optional subpaths (`./realms`, `./di`, `./schema`).
 
 ## Features
 
 - **Wire v3.0 codec & streaming framing:** O(n) length-prefixed decoder with idle buffer shrinking, `#simd` (`U8x16.findByte`) C-string & PG array lexing, reusable zero-alloc `WireWriteCursor` (`TextEncoder.encodeInto`), and `cork()`/`uncork()` write batching.
-- **Universal `await using` disposal:** Idempotent `[Symbol.asyncDispose]()` on `PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `CopyStream`, `PgListener`, and `PgRealmHandle`.
+- **Universal `await using` disposal:** Idempotent `[Symbol.asyncDispose]()` on `PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `CopyStream`, `PgListener`, `PgSqlDatabase`, and `PgRealmHandle`.
 - **TLS & authentication:** All 5 `sslmode` levels (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), STARTTLS (`postgres`) and PostgreSQL 17 direct ALPN (`direct`), `SCRAM-SHA-256`, `SCRAM-SHA-256-PLUS` with ASN.1 DER X.509 channel binding and SASLprep, `MD5`, and opt-in cleartext.
 - **Binary + text type codecs:** Instance-owned `TypeRegistry` with full binary and text codecs (`int8` as `bigint`, exact `numeric` with `±Infinity`/`NaN`, `timestamptz` with `±infinity` and opt-in `micros` mode, `bytea`, `uuid`, `inet`/`cidr`, `interval`, `json`/`jsonb`, and multi-dimensional arrays).
-- **Extended query engine:** FIFO command serialization, safe 1-RTT text cache-miss / binary cache-hit LRU prepared statement cache, explicit `prepare()`, `simple()` multi-statement DDL, concurrent-read `pipeline()`, and cached-plan invalidation retry.
+- **Extended query engine:** FIFO command serialization, safe 1-RTT text cache-miss / binary cache-hit LRU prepared statement cache, zero-matrix `forEachRow()` streaming callback, explicit `prepare()`, `simple()` multi-statement DDL, concurrent-read `pipeline()`, and cached-plan invalidation retry.
 - **Transactions & cancellation:** Scoped `PgTransaction` with post-settle handle invalidation, nested `savepoint()`, `transactionWithRetry()` for SQLSTATE `40001`/`40P01`, and out-of-band `CancelRequest` via `AbortSignal` and `queryTimeoutMs`.
 - **Streaming & pub/sub:** Named portal `PgCursor`, backpressure-aware `copyIn()` / `copyOut()`, and dedicated reconnecting `PgListener` (`LISTEN`/`NOTIFY`).
-- **Pooling & HA:** Single-realm `PgPool` with idle shrinking, jittered `maxLifetimeMs` replenishment, release hygiene (`ROLLBACK`, `RESET ALL`, `DISCARD ALL`), PgBouncer transaction-pooling mode, and all 6 libpq `targetSessionAttrs` multi-host HA modes.
-- **Optional HyperTS subpaths & SQL seam:** `hyper-pg/realms`, `hyper-pg/di`, `hyper-pg/schema`, plus core `createPgSqlDriver()` / `createHyperSqlCompatClient()` for `@exprtlabs/hyper-sql`.
+- **Pooling & HA:** Single-realm `PgPool` with unref'd idle shrinking, jittered `maxLifetimeMs` replenishment, release hygiene (`ROLLBACK`, `RESET ALL`, `DISCARD ALL`), PgBouncer transaction-pooling mode, and all 6 libpq `targetSessionAttrs` multi-host HA modes.
+- **Official SQL adapter & optional HyperTS subpaths:** Standalone `hyper-pg/sql` (`createPgSqlDb` / `PgSqlDatabase`), core `createPgSqlDriver()` / `createHyperSqlCompatClient()`, plus optional `hyper-pg/realms`, `hyper-pg/di`, and `hyper-pg/schema`.
 
 ## Runtime Compatibility (Node.js vs HyperTS)
 
@@ -21,33 +21,23 @@ Core `hyper-pg` has **zero runtime dependencies** and builds and runs in plain N
 | Entrypoint / Feature | Plain Node.js (no `@hyperts/*`) | HyperTS Native | Notes |
 | --- | --- | --- | --- |
 | `hyper-pg` (`PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `copyIn`/`copyOut`, `PgListener`, `TypeRegistry`, `createPgSqlDriver`, `createHyperSqlCompatClient`, 6-mode HA, TLS/ALPN/SCRAM, PgBouncer) | **Yes** | **Yes** | Uses built-in `node:*` modules in Node (`dist/index.js`) and `@hyperts/sys/*` under `"native"` builds. |
+| `hyper-pg/sql` (`createPgSqlDb`, `PgSqlDatabase`, `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`) | **Yes** | **Yes** | Zero `@hyperts/*` dependencies; works identically in Node.js 24+ and HyperTS native. |
 | `hyper-pg/realms` (`PgRealmHandle`) | **HyperTS only** | **Yes** | Requires `@hyperts/threads` (`realmLocal`, `freeze`/`build`, `serve`). Designed for HyperTS multi-threaded worker realms. |
 | `hyper-pg/di` (`PgModule`, `PG_POOL`, `ManagedPgLifecycle`) | Requires `@hyperts/di` | **Yes** | Optional peer dependency `@hyperts/di`. |
 | `hyper-pg/schema` (`typedQuery`, `typedOne`, `typedMaybeOne`, `PgBytes`) | Requires `@hyperts/schema` + explicit `plan` | **Yes** (auto `plan`) | Omitting the 5th `plan` argument relies on the **HyperTS compiler** to synthesize `PlanOf<TRow>` at compile time. In plain Node.js without the HyperTS compiler, pass an explicit `PlanOf<TRow>` as the 5th argument. |
 | Standalone native binary (`hyperts build`) | **HyperTS only** | **Yes** | Requires `@hyperts/compiler` and `@hyperts/sys`. |
 
-## Installation, Building & Publishing
-
-Core `hyper-pg` compiles to standalone ESM JavaScript + `.d.ts` files (`dist/`) with **no `@hyperts/*` packages required**:
+## Installation
 
 ```bash
-# Build standalone Node.js dist/ (works without any @hyperts/* packages installed)
-npm run build
-
-# Pack or publish (prepublishOnly runs `npm run build`; remove `"private": true` in package.json before publishing to npm)
-npm pack
+npm install hyper-pg
 ```
 
-For local monorepo development with HyperTS native builds and optional subpaths:
-
-```bash
-# Link local @hyperts/* workspace packages and TypeScript into node_modules
-./scripts/link-deps.sh
-```
+Requires Node.js `>=24` (or HyperTS native). Core `hyper-pg` and `hyper-pg/sql` have **zero runtime dependencies** and require no `@hyperts/*` packages.
 
 ## Quick Start
 
-### Single Client (`PgClient`) & `await using` Disposal
+### Single Client (`PgClient`), `forEachRow()` & `await using` Disposal
 
 ```ts
 import { PgClient, pgInt4, pgText } from 'hyper-pg'
@@ -63,6 +53,11 @@ const res = await client.query(
 for (const row of res.rows) {
   console.log(row.get('id'), row.get('name'))
 }
+
+// Zero-matrix synchronous row streaming (also available on PgPool, PgTransaction, PgExclusiveSession, PgSqlDb, and PgRealmHandle)
+await client.forEachRow('SELECT id, name FROM users LIMIT $1', [100], (row) => {
+  console.log(row[0], row[1])
+})
 // Automatically calls client.close() on scope exit (idempotent)
 ```
 
@@ -342,6 +337,23 @@ const server = await serve({ port: 8080, realms: 4 }, async () => {
 // If you also use @hyperts/di inside each realm, bind { provide: PG_POOL, useFactory: () => db.get().pool() }
 ```
 
+### Official SQL Adapter (`hyper-pg/sql`) *(Works in both Node.js and HyperTS)*
+
+```ts
+import { createPgSqlDb } from 'hyper-pg/sql'
+
+await using db = createPgSqlDb({
+  url: 'postgres://app:secret@127.0.0.1:5432/mydb',
+  max: 10,
+})
+
+const qUser = { name: 'get_user', text: 'SELECT id, name FROM users WHERE id = $1', writes: false }
+const user = await db.one(qUser, [1n])
+await db.forEachRow(qUser, [1n], (row) => {
+  console.log(row[0], row[1])
+})
+```
+
 ### `@exprtlabs/hyper-sql` Driver Seam (`PgSqlDriver`) *(Works in both Node.js and HyperTS)*
 
 ```ts
@@ -391,13 +403,19 @@ PG_URL="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable" \
 ## Development & Test Commands
 
 ```bash
-# Build standalone Node.js dist/ (requires zero @hyperts/* packages)
+# Build standalone core dist/ (requires zero @hyperts/* packages)
+npm run build:core
+
+# Build all 5 entrypoints (core, sql, realms, di, schema)
 npm run build
+
+# Verify packed npm tarball (ESM runtime import + nodenext consumer typecheck)
+npm run verify:pack
 
 # Dual strict typecheck (HyperTS native conditions + Node 24)
 npm run typecheck
 
-# In-process unit test suite (100 tests)
+# In-process unit test suite
 npm test
 
 # Offline conformance suite (libpq URI, 1-byte TCP fragmentation fuzz, libpq_pipeline)

@@ -2075,9 +2075,9 @@ describe('PgClient extended query, LRU cache, invalidation retry, FIFO, pipeline
       await client.query('SELECT $1::int4 AS b', [2])
       assert.deepEqual(closedStatements, [])
 
-      // Cached hit on _hpg_2 with invalid int4 param throws inside writeBindDirect -> must NOT clear pendingCloseStatements
+      // Cached hit on _hpg_2 with out-of-range int4 param throws inside writeBindDirect -> must NOT clear pendingCloseStatements
       await assert.rejects(
-        () => client.query('SELECT $1::int4 AS b', ['not-an-int']),
+        () => client.query('SELECT $1::int4 AS b', [2147483648]),
         (err: unknown) => err instanceof PgProtocolError && err.code === PG_ERR_MALFORMED_VALUE,
       )
       assert.deepEqual(closedStatements, [])

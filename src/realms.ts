@@ -21,7 +21,7 @@ import type {
 } from './config.ts'
 import { PG_ERR_CLOSED, pgConnectionError } from './errors.ts'
 import { PgPool } from './pool/pool.ts'
-import type { PgParam } from './types/values.ts'
+import type { PgParam, PgValue } from './types/values.ts'
 
 export interface RealmPgConfig {
   readonly url?: string | undefined
@@ -184,6 +184,15 @@ export class PgRealmHandle {
     opts?: QueryOptions,
   ): Promise<QueryResult> {
     return this.pool().query(sql, params, opts)
+  }
+
+  forEachRow(
+    sql: string,
+    params: readonly PgParam[] | undefined,
+    onRow: (row: readonly PgValue[]) => void,
+    opts?: QueryOptions,
+  ): Promise<void> {
+    return this.pool().forEachRow(sql, params, onRow, opts)
   }
 
   simple(sql: string, opts?: QueryOptions): Promise<readonly SimpleQueryResult[]> {
