@@ -7,3 +7,4 @@ dist/
 .devcenter/
 AGENTS.local.md
 .DS_Store
+docs/
