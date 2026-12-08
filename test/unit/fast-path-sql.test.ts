@@ -15,17 +15,31 @@ import {
   PgTimeoutError,
 } from '../../src/errors.ts'
 import { PgPool } from '../../src/pool/pool.ts'
-import { createPgSqlDb, type SqlOutput, type SqlQuery } from '../../src/sql-driver.ts'
+import {
+  createPgSqlDb,
+  type SqlOutput,
+  type SqlQuery,
+} from '../../src/sql-driver.ts'
 import type { PgValue } from '../../src/types/values.ts'
 import {
   OID_BOOL,
+  OID_BOOL_ARRAY,
   OID_BYTEA,
+  OID_BYTEA_ARRAY,
+  OID_FLOAT8_ARRAY,
   OID_INT4,
   OID_INT4_ARRAY,
   OID_INT8,
+  OID_INT8_ARRAY,
   OID_INTERVAL,
+  OID_INTERVAL_ARRAY,
+  OID_JSON,
+  OID_JSONB,
+  OID_JSONB_ARRAY,
   OID_TEXT,
+  OID_TEXT_ARRAY,
   OID_TIMESTAMPTZ,
+  OID_TIMESTAMPTZ_ARRAY,
 } from '../../src/types/oids.ts'
 import { concatChunks } from '../../src/wire/encoder.ts'
 import type { PgFormatCode, PgTxStatus } from '../../src/wire/messages.ts'
@@ -347,6 +361,25 @@ async function startMockSqlServer(opts?: {
                 ]),
               ]),
             )
+          } else if (sql === 'SELECT_ARRAYS') {
+            sock.write(
+              concatChunks([
+                msgParameterDescription([]),
+                msgRowDescription([
+                  { name: 'bools', typeOid: OID_BOOL_ARRAY, format: 0 },
+                  { name: 'texts', typeOid: OID_TEXT_ARRAY, format: 0 },
+                  { name: 'bigs', typeOid: OID_INT8_ARRAY, format: 0 },
+                  { name: 'floats', typeOid: OID_FLOAT8_ARRAY, format: 0 },
+                  { name: 'blobs', typeOid: OID_BYTEA_ARRAY, format: 0 },
+                  { name: 'ts', typeOid: OID_TIMESTAMPTZ_ARRAY, format: 0 },
+                  { name: 'ivs', typeOid: OID_INTERVAL_ARRAY, format: 0 },
+                  { name: 'jsons', typeOid: OID_JSONB_ARRAY, format: 0 },
+                  { name: 'mat', typeOid: OID_INT4_ARRAY, format: 0 },
+                  { name: 'j', typeOid: OID_JSON, format: 0 },
+                  { name: 'jb', typeOid: OID_JSONB, format: 0 },
+                ]),
+              ]),
+            )
           } else if (sql === 'SELECT_EMPTY' || sql === 'SELECT_TWO' || sql.startsWith('SELECT')) {
             sock.write(
               concatChunks([
@@ -443,6 +476,25 @@ async function startMockSqlServer(opts?: {
               sock.write(
                 concatChunks([
                   msgDataRow([utf8('1 mon 2 days 00:00:03'), utf8('{10,20,30}')]),
+                  msgCommandComplete('SELECT 1'),
+                ]),
+              )
+            } else if (sql === 'SELECT_ARRAYS') {
+              sock.write(
+                concatChunks([
+                  msgDataRow([
+                    utf8('{t,f,NULL}'),
+                    utf8('{"",NULL,"NULL","a,b","x\\"y","c\\\\d"}'),
+                    utf8('{-9223372036854775808,0,9223372036854775807,NULL}'),
+                    utf8('{1.5,NaN,Infinity,-Infinity,NULL}'),
+                    utf8('{"\\\\x0102ff",NULL}'),
+                    utf8('{"2026-05-01 12:00:00.123456+00",NULL}'),
+                    utf8('{"1 mon 2 days 00:00:03",NULL}'),
+                    utf8('{"{\\"a\\":1}",NULL}'),
+                    utf8('{{1,2},{3,NULL}}'),
+                    utf8('{"k":"v"}'),
+                    utf8('{"k":2}'),
+                  ]),
                   msgCommandComplete('SELECT 1'),
                 ]),
               )
@@ -824,13 +876,13 @@ describe('hyper-pg/sql (createPgSqlDb)', () => {
       assert.ok(sRow[5] instanceof Date)
       assert.equal(sRow[5].toISOString(), '2026-05-01T12:00:00.000Z')
 
-      // Compound columns: PgInterval -> string, int4[] -> JSON string
+      // Compound columns: PgInterval -> string, int4[] -> PostgreSQL array literal
       const compoundRows = await db.all(qCompound, [])
       assert.equal(compoundRows.length, 1)
       const cRow = compoundRows[0]
       assert.ok(cRow !== undefined)
       assert.equal(typeof cRow[0], 'string')
-      assert.equal(cRow[1], '[10,20,30]')
+      assert.equal(cRow[1], '{10,20,30}')
     } finally {
       await client.close()
       await srv.close()
@@ -1083,7 +1135,7 @@ describe('forEachRow synchronous streaming', () => {
       })
       assert.equal(sqlRows.length, 1)
       assert.equal(typeof sqlRows[0]?.[0], 'string')
-      assert.equal(sqlRows[0]?.[1], '[10,20,30]')
+      assert.equal(sqlRows[0]?.[1], '{10,20,30}')
     } finally {
       await client.close()
       await srv.close()
@@ -1162,4 +1214,115 @@ describe('forEachRow synchronous streaming', () => {
       await srv.close()
     }
   })
+})
+
+// ---------------------------------------------------------------------------
+// 4. hyper-sql compatibility: timestamptzMode 'string', PG array literals, tx signal
+// ---------------------------------------------------------------------------
+
+describe('hyper-sql compatibility fixes', () => {
+  it('accepts timestamptzMode string and date in createPgSqlDb while rejecting micros, and formats PG array literals', async () => {
+    const srv = await startMockSqlServer()
+    const poolStr = new PgPool({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      timestamptzMode: 'string',
+      preparedStatements: { kind: 'unnamed' },
+    })
+    const qScalar: SqlQuery = { name: 'scalar', text: 'SELECT_SCALAR', writes: false }
+    const qArrays: SqlQuery = { name: 'arrays', text: 'SELECT_ARRAYS', writes: false }
+
+    try {
+      const db = createPgSqlDb(poolStr)
+      const sRow = await db.one(qScalar, [])
+      assert.ok(sRow !== undefined)
+      assert.equal(sRow[5], '2026-05-01T12:00:00Z')
+
+      const expectedArrayRow: readonly SqlOutput[] = [
+        '{t,f,NULL}',
+        '{"",NULL,"NULL","a,b","x\\"y","c\\\\d"}',
+        '{-9223372036854775808,0,9223372036854775807,NULL}',
+        '{1.5,NaN,Infinity,-Infinity,NULL}',
+        '{"\\\\x0102ff",NULL}',
+        '{2026-05-01T12:00:00.123456Z,NULL}',
+        '{"1 mons 2 days 00:00:03",NULL}',
+        '{"{\\"a\\":1}",NULL}',
+        '{{1,2},{3,NULL}}',
+        '{"k":"v"}',
+        '{"k":2}',
+      ]
+      assert.deepEqual(await db.one(qArrays, []), expectedArrayRow)
+
+      const streamed: (readonly SqlOutput[])[] = []
+      await db.forEachRow(qArrays, [], (row) => {
+        streamed.push([...row])
+      })
+      assert.deepEqual(streamed, [expectedArrayRow])
+    } finally {
+      await poolStr.close()
+      await srv.close()
+    }
+  })
+
+  it('handles commit({ signal }) and rollback({ signal }) on TransactionSqlTx and SavepointSqlTx without stranding active tx', async () => {
+    const srv = await startMockSqlServer()
+    const client = await PgClient.connect({
+      host: '127.0.0.1',
+      port: srv.port,
+      ssl: { mode: 'disable' },
+      preparedStatements: { kind: 'unnamed' },
+    })
+
+    try {
+      const db = createPgSqlDb(client)
+      const abortedAc = new AbortController()
+      abortedAc.abort()
+      const liveAc = new AbortController()
+
+      // Pre-aborted commit/rollback on TransactionSqlTx leaves tx roll-backable via asyncDispose
+      const rollbacksBefore = srv.executedSql.filter((s) => s === 'ROLLBACK').length
+      {
+        await using tx = await db.beginTransaction()
+        await assert.rejects(
+          () => tx.commit({ signal: abortedAc.signal }),
+          (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
+        )
+        await assert.rejects(
+          () => tx.rollback({ signal: abortedAc.signal }),
+          (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
+        )
+      }
+      assert.equal(srv.executedSql.filter((s) => s === 'ROLLBACK').length, rollbacksBefore + 1)
+
+      // Live signal forwarded on TransactionSqlTx & SavepointSqlTx
+      const tx2 = await db.beginTransaction()
+      const spRollbacksBefore = srv.executedSql.filter((s) =>
+        s.startsWith('ROLLBACK TO SAVEPOINT'),
+      ).length
+      {
+        await using sp = await tx2.beginTransaction()
+        await assert.rejects(
+          () => sp.commit({ signal: abortedAc.signal }),
+          (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
+        )
+        await assert.rejects(
+          () => sp.rollback({ signal: abortedAc.signal }),
+          (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
+        )
+      }
+      assert.equal(
+        srv.executedSql.filter((s) => s.startsWith('ROLLBACK TO SAVEPOINT')).length,
+        spRollbacksBefore + 1,
+      )
+
+      const sp2 = await tx2.beginTransaction()
+      await sp2.commit({ signal: liveAc.signal })
+      await tx2.commit({ signal: liveAc.signal })
+    } finally {
+      await client.close()
+      await srv.close()
+    }
+  })
+
 })

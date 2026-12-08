@@ -39,7 +39,7 @@ export type TargetSessionAttrs =
 
 export type ResetOnRelease = 'none' | 'discard-all' | 'reset-all'
 
-export type TimestamptzMode = 'date' | 'micros'
+export type TimestamptzMode = 'date' | 'micros' | 'string'
 
 export type PgHostEndpoint =
   | { readonly kind: 'tcp'; readonly host: string; readonly port: number }
@@ -774,8 +774,22 @@ export function resolveClientConfig(config: PgClientConfig): ResolvedClientConfi
   const allowCleartextOverPlaintext =
     config.allowCleartextOverPlaintext !== undefined ? config.allowCleartextOverPlaintext : false
   const int8AsNumber = config.int8AsNumber !== undefined ? config.int8AsNumber : false
-  const timestamptzMode: TimestamptzMode =
-    config.timestamptzMode !== undefined ? config.timestamptzMode : 'date'
+  const rawTimestamptzMode = config.timestamptzMode
+  let timestamptzMode: TimestamptzMode
+  if (rawTimestamptzMode === undefined) {
+    timestamptzMode = 'date'
+  } else if (
+    rawTimestamptzMode === 'date' ||
+    rawTimestamptzMode === 'micros' ||
+    rawTimestamptzMode === 'string'
+  ) {
+    timestamptzMode = rawTimestamptzMode
+  } else {
+    throw pgConnectionError(
+      PG_ERR_INVALID_CONFIG,
+      `Invalid timestamptzMode: ${String(rawTimestamptzMode)} (expected 'date', 'micros', or 'string')`,
+    )
+  }
 
   return {
     hosts,

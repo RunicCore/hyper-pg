@@ -1,12 +1,11 @@
-// Native driver seam and official strict-mode hyper-pg/sql adapter for @exprtlabs/hyper-sql.
+// Official strict-mode hyper-pg/sql adapter for @exprtlabs/hyper-sql.
 // Core only: zero imports from @hyperts/{threads,di,schema}; zero module-level heap state.
 
 import { PgClient } from './client/client.ts'
-import type { PgPoolConfig } from './config.ts'
+import type { PgPoolConfig, TimestamptzMode } from './config.ts'
 import type {
   PipelineItem,
   PipelineItemResult,
-  PreparedStatement,
   QueryOptions,
   QueryResult,
 } from './client/types.ts'
@@ -54,53 +53,18 @@ import {
   OID_UUID,
   OID_VARCHAR,
 } from './types/oids.ts'
+import { formatTextArray } from './types/array-lexer.ts'
 import type { TypeRegistry } from './types/registry.ts'
-import { encodeIntervalText } from './types/text.ts'
-import { isPgInterval, type PgParam, type PgValue } from './types/values.ts'
+import { encodeByteaText, encodeFloatText, encodeIntervalText } from './types/text.ts'
+import {
+  isPgInterval,
+  isPgParamArray,
+  isPgTypedParam,
+  isPgValueArray,
+  type PgParam,
+  type PgValue,
+} from './types/values.ts'
 import type { PgFieldDescription } from './wire/messages.ts'
-
-export interface PgSqlExecResult {
-  readonly command: string
-  readonly rowCount: number | null
-}
-
-export interface PgSqlDriver {
-  queryRows(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<readonly (readonly PgValue[])[]>
-  exec(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<PgSqlExecResult>
-  transaction<T>(
-    fn: (tx: PgSqlDriver) => Promise<T>,
-    opts?: TransactionOptions,
-  ): Promise<T>
-  prepare(
-    sql: string,
-    paramOids?: readonly number[],
-    opts?: QueryOptions,
-  ): Promise<PreparedStatement>
-}
-
-export interface HyperSqlCompatQueryConfig {
-  readonly text: string
-  readonly values?: readonly PgParam[] | undefined
-  readonly rowMode?: 'array' | undefined
-}
-
-export interface HyperSqlCompatQueryResult {
-  readonly rows: readonly (readonly PgValue[])[]
-  readonly rowCount: number | null
-  readonly command: string
-}
-
-export interface HyperSqlCompatClient {
-  query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult>
-}
 
 // ---------------------------------------------------------------------------
 // Official strict-mode hyper-pg/sql adapter (structurally compatible with hyper-sql PgDb)
@@ -186,22 +150,8 @@ export interface PgSqlDb extends AsyncDisposable {
 }
 
 export interface PgSqlTx extends PgSqlDb {
-  commit(): Promise<void>
-  rollback(): Promise<void>
-}
-
-function withArrayRowMode(opts: QueryOptions | undefined): QueryOptions {
-  if (opts === undefined) {
-    return { rowMode: 'array' }
-  }
-  const out: {
-    signal?: AbortSignal
-    timeoutMs?: number
-    rowMode: 'array'
-  } = { rowMode: 'array' }
-  if (opts.signal !== undefined) out.signal = opts.signal
-  if (opts.timeoutMs !== undefined) out.timeoutMs = opts.timeoutMs
-  return out
+  commit(options?: SqlQueryOptions): Promise<void>
+  rollback(options?: SqlQueryOptions): Promise<void>
 }
 
 function sqlOptsToQueryOptions(opts: SqlQueryOptions | undefined): QueryOptions {
@@ -302,41 +252,38 @@ function areRowsDirectSqlOutput(
   return true
 }
 
-function pgValueToJsonCompatible(value: PgValue): unknown {
-  if (
-    value === null ||
-    typeof value === 'boolean' ||
-    typeof value === 'number' ||
-    typeof value === 'string'
-  ) {
-    return value
+function formatSqlArrayElement(item: PgParam): string {
+  if (item === null) {
+    return 'NULL'
   }
-  if (typeof value === 'bigint') {
-    return value.toString()
+  if (typeof item === 'boolean') {
+    return item ? 't' : 'f'
   }
-  if (value instanceof Date) {
-    return value.toISOString()
+  if (typeof item === 'number') {
+    return encodeFloatText(item)
   }
-  if (value instanceof Uint8Array) {
-    const hex: string[] = []
-    for (let i = 0; i < value.length; i++) {
-      const b = value[i] ?? 0
-      hex.push(b.toString(16).padStart(2, '0'))
-    }
-    return `\\x${hex.join('')}`
+  if (typeof item === 'bigint') {
+    return item.toString()
   }
-  if (Array.isArray(value)) {
-    const arr: unknown[] = []
-    for (let i = 0; i < value.length; i++) {
-      const item = value[i]
-      arr.push(item === undefined ? null : pgValueToJsonCompatible(item))
-    }
-    return arr
+  if (typeof item === 'string') {
+    return item
   }
-  if (isPgInterval(value)) {
-    return encodeIntervalText(value)
+  if (item instanceof Date) {
+    return item.toISOString()
   }
-  return null
+  if (item instanceof Uint8Array) {
+    return encodeByteaText(item)
+  }
+  if (isPgInterval(item)) {
+    return encodeIntervalText(item)
+  }
+  if (isPgTypedParam(item)) {
+    return formatSqlArrayElement(item.value)
+  }
+  if (isPgParamArray(item)) {
+    return formatTextArray(item, formatSqlArrayElement)
+  }
+  return assertNever(item)
 }
 
 function normalizeCell(value: PgValue): SqlOutput {
@@ -354,7 +301,10 @@ function normalizeCell(value: PgValue): SqlOutput {
   if (isPgInterval(value)) {
     return encodeIntervalText(value)
   }
-  return JSON.stringify(pgValueToJsonCompatible(value))
+  if (isPgValueArray(value)) {
+    return formatTextArray(value, formatSqlArrayElement)
+  }
+  return assertNever(value)
 }
 
 function normalizeRows(rows: readonly (readonly PgValue[])[]): SqlOutput[][] {
@@ -869,11 +819,18 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
     }
   }
 
-  async commit(): Promise<void> {
+  async commit(options?: SqlQueryOptions): Promise<void> {
     this.assertActive()
+    if (options?.signal !== undefined && options.signal.aborted) {
+      throw pgTimeoutError(
+        PG_ERR_QUERY_CANCELED,
+        'Transaction commit was canceled by AbortSignal',
+        0,
+      )
+    }
     this.state = 'committing'
     try {
-      await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+      await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`, [], sqlOptsToQueryOptions(options))
       this.state = 'closed'
     } catch (err) {
       this.state = 'active'
@@ -881,7 +838,7 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
     }
   }
 
-  async rollback(): Promise<void> {
+  async rollback(options?: SqlQueryOptions): Promise<void> {
     switch (this.state) {
       case 'closed':
         return
@@ -890,11 +847,20 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
           PG_ERR_UNEXPECTED_STATE,
           `Cannot roll back savepoint '${this.spName}' while commit is in progress`,
         )
-      case 'active':
+      case 'active': {
+        if (options?.signal !== undefined && options.signal.aborted) {
+          throw pgTimeoutError(
+            PG_ERR_QUERY_CANCELED,
+            'Transaction rollback was canceled by AbortSignal',
+            0,
+          )
+        }
         this.state = 'closed'
-        await this.tx.query(`ROLLBACK TO SAVEPOINT ${this.spName}`)
-        await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+        const queryOpts = sqlOptsToQueryOptions(options)
+        await this.tx.query(`ROLLBACK TO SAVEPOINT ${this.spName}`, [], queryOpts)
+        await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`, [], queryOpts)
         return
+      }
       default:
         assertNever(this.state)
     }
@@ -919,12 +885,12 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
 }
 
 class TransactionSqlTx extends TransactionSqlDb implements PgSqlTx {
-  commit(): Promise<void> {
-    return this.tx.commit()
+  commit(options?: SqlQueryOptions): Promise<void> {
+    return this.tx.commit(options?.signal !== undefined ? { signal: options.signal } : undefined)
   }
 
-  rollback(): Promise<void> {
-    return this.tx.rollback()
+  rollback(options?: SqlQueryOptions): Promise<void> {
+    return this.tx.rollback(options?.signal !== undefined ? { signal: options.signal } : undefined)
   }
 
   override [Symbol.asyncDispose](): Promise<void> {
@@ -1196,18 +1162,24 @@ export class PgSqlDatabase implements PgSqlDb {
   }
 }
 
-function assertSqlDbConfig(int8AsNumber: boolean, timestamptzMode: string): void {
+function assertSqlDbConfig(int8AsNumber: boolean, timestamptzMode: TimestamptzMode): void {
   if (int8AsNumber) {
     throw pgConnectionError(
       PG_ERR_INVALID_CONFIG,
       'createPgSqlDb requires int8AsNumber: false so PostgreSQL int8 decodes as bigint',
     )
   }
-  if (timestamptzMode !== 'date') {
-    throw pgConnectionError(
-      PG_ERR_INVALID_CONFIG,
-      "createPgSqlDb requires timestamptzMode: 'date' so PostgreSQL timestamptz decodes as Date",
-    )
+  switch (timestamptzMode) {
+    case 'date':
+    case 'string':
+      return
+    case 'micros':
+      throw pgConnectionError(
+        PG_ERR_INVALID_CONFIG,
+        "createPgSqlDb requires timestamptzMode: 'date' or 'string' (not 'micros')",
+      )
+    default:
+      assertNever(timestamptzMode)
   }
 }
 
@@ -1220,236 +1192,12 @@ export function createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDa
     assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
     return new PgSqlDatabase(target, false)
   }
-  assertSqlDbConfig(target.int8AsNumber === true, target.timestamptzMode ?? 'date')
   const pool = new PgPool(target)
-  assertSqlDbConfig(pool.config.int8AsNumber, pool.config.timestamptzMode)
+  try {
+    assertSqlDbConfig(pool.config.int8AsNumber, pool.config.timestamptzMode)
+  } catch (err) {
+    void pool.close()
+    throw err
+  }
   return new PgSqlDatabase(pool, true)
-}
-
-// ---------------------------------------------------------------------------
-// Legacy PgSqlDriver & HyperSqlCompatClient adapters
-// ---------------------------------------------------------------------------
-
-class PooledPreparedStatement implements PreparedStatement {
-  readonly name: string
-  readonly sql: string
-  readonly paramOids: readonly number[]
-  readonly fields: readonly PgFieldDescription[]
-  private readonly inner: PreparedStatement
-  private readonly releaseClient: () => void
-  private released = false
-
-  constructor(inner: PreparedStatement, releaseClient: () => void) {
-    this.name = inner.name
-    this.sql = inner.sql
-    this.paramOids = inner.paramOids
-    this.fields = inner.fields
-    this.inner = inner
-    this.releaseClient = releaseClient
-  }
-
-  execute(params?: readonly PgParam[], opts?: QueryOptions): Promise<QueryResult> {
-    return this.inner.execute(params, opts)
-  }
-
-  async close(): Promise<void> {
-    if (this.released) {
-      return
-    }
-    this.released = true
-    try {
-      await this.inner.close()
-    } finally {
-      this.releaseClient()
-    }
-  }
-}
-
-class TransactionPreparedStatement implements PreparedStatement {
-  readonly name: string
-  readonly sql: string
-  readonly paramOids: readonly number[]
-  readonly fields: readonly PgFieldDescription[]
-  private readonly tx: PgTransaction
-  private closed = false
-
-  constructor(tx: PgTransaction, sql: string, paramOids: readonly number[]) {
-    this.name = ''
-    this.sql = sql
-    this.paramOids = paramOids
-    this.fields = []
-    this.tx = tx
-  }
-
-  execute(params?: readonly PgParam[], opts?: QueryOptions): Promise<QueryResult> {
-    if (this.closed) {
-      return Promise.reject(
-        pgConnectionError(PG_ERR_CLOSED, 'Prepared statement has been closed'),
-      )
-    }
-    return this.tx.query(this.sql, params, opts)
-  }
-
-  close(): Promise<void> {
-    this.closed = true
-    return Promise.resolve()
-  }
-}
-
-class TransactionSqlDriver implements PgSqlDriver {
-  private readonly tx: PgTransaction
-
-  constructor(tx: PgTransaction) {
-    this.tx = tx
-  }
-
-  async queryRows(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<readonly (readonly PgValue[])[]> {
-    const res = await this.tx.query(sql, params, withArrayRowMode(opts))
-    return res.rawRows
-  }
-
-  async exec(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<PgSqlExecResult> {
-    const res = await this.tx.query(sql, params, withArrayRowMode(opts))
-    return { command: res.command, rowCount: res.rowCount }
-  }
-
-  transaction<T>(fn: (tx: PgSqlDriver) => Promise<T>): Promise<T> {
-    return this.tx.savepoint((sp) => fn(new TransactionSqlDriver(sp)))
-  }
-
-  prepare(
-    sql: string,
-    paramOids?: readonly number[],
-  ): Promise<PreparedStatement> {
-    return Promise.resolve(new TransactionPreparedStatement(this.tx, sql, paramOids ?? []))
-  }
-}
-
-class ClientSqlDriver implements PgSqlDriver {
-  private readonly client: PgClient
-
-  constructor(client: PgClient) {
-    this.client = client
-  }
-
-  async queryRows(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<readonly (readonly PgValue[])[]> {
-    const res = await this.client.query(sql, params, withArrayRowMode(opts))
-    return res.rawRows
-  }
-
-  async exec(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<PgSqlExecResult> {
-    const res = await this.client.query(sql, params, withArrayRowMode(opts))
-    return { command: res.command, rowCount: res.rowCount }
-  }
-
-  transaction<T>(
-    fn: (tx: PgSqlDriver) => Promise<T>,
-    opts?: TransactionOptions,
-  ): Promise<T> {
-    return runTransaction(this.client, (tx) => fn(new TransactionSqlDriver(tx)), opts)
-  }
-
-  prepare(
-    sql: string,
-    paramOids?: readonly number[],
-    opts?: QueryOptions,
-  ): Promise<PreparedStatement> {
-    return this.client.prepare(sql, paramOids, opts)
-  }
-}
-
-class PoolSqlDriver implements PgSqlDriver {
-  private readonly pool: PgPool
-
-  constructor(pool: PgPool) {
-    this.pool = pool
-  }
-
-  async queryRows(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<readonly (readonly PgValue[])[]> {
-    const res = await this.pool.query(sql, params, withArrayRowMode(opts))
-    return res.rawRows
-  }
-
-  async exec(
-    sql: string,
-    params?: readonly PgParam[],
-    opts?: QueryOptions,
-  ): Promise<PgSqlExecResult> {
-    const res = await this.pool.query(sql, params, withArrayRowMode(opts))
-    return { command: res.command, rowCount: res.rowCount }
-  }
-
-  transaction<T>(
-    fn: (tx: PgSqlDriver) => Promise<T>,
-    opts?: TransactionOptions,
-  ): Promise<T> {
-    return this.pool.transaction((tx) => fn(new TransactionSqlDriver(tx)), opts)
-  }
-
-  async prepare(
-    sql: string,
-    paramOids?: readonly number[],
-    opts?: QueryOptions,
-  ): Promise<PreparedStatement> {
-    const acquireOpts = opts?.signal !== undefined ? { signal: opts.signal } : undefined
-    const borrowed = await this.pool.acquire(acquireOpts)
-    try {
-      const stmt = await borrowed.client.prepare(sql, paramOids, opts)
-      return new PooledPreparedStatement(stmt, () => borrowed.release())
-    } catch (err) {
-      borrowed.release()
-      throw err
-    }
-  }
-}
-
-class HyperSqlCompatAdapter implements HyperSqlCompatClient {
-  private readonly target: PgPool | PgClient
-
-  constructor(target: PgPool | PgClient) {
-    this.target = target
-  }
-
-  async query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult> {
-    const res =
-      this.target instanceof PgPool
-        ? await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
-        : await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
-    return {
-      rows: res.rawRows,
-      rowCount: res.rowCount,
-      command: res.command,
-    }
-  }
-}
-
-export function createPgSqlDriver(target: PgPool | PgClient): PgSqlDriver {
-  if (target instanceof PgPool) {
-    return new PoolSqlDriver(target)
-  }
-  return new ClientSqlDriver(target)
-}
-
-export function createHyperSqlCompatClient(target: PgPool | PgClient): HyperSqlCompatClient {
-  return new HyperSqlCompatAdapter(target)
 }
