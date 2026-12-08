@@ -6,6 +6,7 @@ import type { TimestamptzMode } from '../config.ts'
 import {
   PG_ERR_INT8_OVERFLOW,
   PG_ERR_MALFORMED_VALUE,
+  assertNever,
   pgProtocolError,
 } from '../errors.ts'
 import { validateNoNul } from '../ident.ts'
@@ -1617,6 +1618,21 @@ export function encodeTimetzBinary(value: PgParam): Uint8Array {
 // timestamp (1114)
 // ---------------------------------------------------------------------------
 
+function formatPgMicrosIso(pgUs: bigint, suffix: '' | 'Z'): string {
+  let pgDaysBig = pgUs / US_PER_DAY
+  let remUs = pgUs % US_PER_DAY
+  if (remUs < 0n) {
+    pgDaysBig -= 1n
+    remUs += US_PER_DAY
+  }
+  const civil = civilFromDays(Number(pgDaysBig) + PG_EPOCH_UNIX_DAYS)
+  return `${formatYear(civil.year)}-${pad2(civil.month)}-${pad2(civil.day)}T${formatTimeOfDayUs(remUs)}${suffix}`
+}
+
+export function formatPgMicrosUtcIso(pgUs: bigint): string {
+  return formatPgMicrosIso(pgUs, 'Z')
+}
+
 export function decodeTimestampBinaryAt(bytes: Uint8Array, off: number, len: number): string {
   if (len !== 8) {
     throw pgProtocolError(
@@ -1627,15 +1643,7 @@ export function decodeTimestampBinaryAt(bytes: Uint8Array, off: number, len: num
   const pgUs = readInt64BE(bytes, off)
   if (pgUs === INT64_MAX) return 'infinity'
   if (pgUs === INT64_MIN) return '-infinity'
-
-  let pgDaysBig = pgUs / US_PER_DAY
-  let remUs = pgUs % US_PER_DAY
-  if (remUs < 0n) {
-    pgDaysBig -= 1n
-    remUs += US_PER_DAY
-  }
-  const civil = civilFromDays(Number(pgDaysBig) + PG_EPOCH_UNIX_DAYS)
-  return `${formatYear(civil.year)}-${pad2(civil.month)}-${pad2(civil.day)}T${formatTimeOfDayUs(remUs)}`
+  return formatPgMicrosIso(pgUs, '')
 }
 
 export function decodeTimestampBinary(bytes: Uint8Array): string {
@@ -1681,21 +1689,28 @@ export function pgMicrosToTimestamptzValue(
 ): PgTimestampValue {
   if (pgUs === INT64_MAX) return 'infinity'
   if (pgUs === INT64_MIN) return '-infinity'
-  const unixUs = pgUs + PG_EPOCH_UNIX_US
-  if (mode === 'micros') {
-    return unixUs
+  switch (mode) {
+    case 'micros':
+      return pgUs + PG_EPOCH_UNIX_US
+    case 'string':
+      return formatPgMicrosUtcIso(pgUs)
+    case 'date': {
+      const unixUs = pgUs + PG_EPOCH_UNIX_US
+      let ms = unixUs / 1000n
+      if (unixUs < 0n && unixUs % 1000n !== 0n) {
+        ms -= 1n
+      }
+      if (ms < JS_DATE_MIN_MS || ms > JS_DATE_MAX_MS) {
+        throw pgProtocolError(
+          PG_ERR_MALFORMED_VALUE,
+          `timestamptz value exceeds JavaScript Date bounds (use timestamptzMode: 'micros' or 'string')`,
+        )
+      }
+      return new Date(Number(ms))
+    }
+    default:
+      return assertNever(mode)
   }
-  let ms = unixUs / 1000n
-  if (unixUs < 0n && unixUs % 1000n !== 0n) {
-    ms -= 1n
-  }
-  if (ms < JS_DATE_MIN_MS || ms > JS_DATE_MAX_MS) {
-    throw pgProtocolError(
-      PG_ERR_MALFORMED_VALUE,
-      `timestamptz value exceeds JavaScript Date bounds (use timestamptzMode: 'micros')`,
-    )
-  }
-  return new Date(Number(ms))
 }
 
 export function decodeTimestamptzBinaryAt(

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { resolveClientConfig } from '../../src/config.ts'
 import {
   PG_ERR_INT8_OVERFLOW,
+  PG_ERR_INVALID_CONFIG,
   PG_ERR_MALFORMED_VALUE,
+  PgConnectionError,
   PgProtocolError,
 } from '../../src/errors.ts'
 import { formatTextArray, parseTextArray } from '../../src/types/array-lexer.ts'
@@ -61,6 +64,7 @@ import {
   OID_TIME,
   OID_TIMESTAMP,
   OID_TIMESTAMPTZ,
+  OID_TIMESTAMPTZ_ARRAY,
   OID_TIMETZ,
   OID_UUID,
   OID_UUID_ARRAY,
@@ -342,6 +346,46 @@ describe('TypeRegistry scalar binary & text round-trips', () => {
     const tzMinus4 = decodeTimestamptzText('2024-05-01 08:34:56.789123-04', 'micros')
     assert.equal(tz0, tz530)
     assert.equal(tz0, tzMinus4)
+
+    // timestamptzMode: 'string' parity across text & binary (microseconds, UTC Z, infinity, arrays)
+    const strReg = new TypeRegistry({ timestamptzMode: 'string' })
+    const utf8Enc = new TextEncoder()
+    const strCases: readonly (readonly [string, string])[] = [
+      ['2024-05-01 12:34:56.789123+00', '2024-05-01T12:34:56.789123Z'],
+      ['2024-05-01 18:04:56.789123+05:30', '2024-05-01T12:34:56.789123Z'],
+      ['2024-05-01 08:34:56.789123-04', '2024-05-01T12:34:56.789123Z'],
+      ['2024-05-01 12:34:56+00', '2024-05-01T12:34:56Z'],
+      ['1995-03-15 08:09:10.500000+00', '1995-03-15T08:09:10.5Z'],
+      ['1965-11-20 23:59:59.000001+00', '1965-11-20T23:59:59.000001Z'],
+      ['infinity', 'infinity'],
+      ['-infinity', '-infinity'],
+    ]
+    for (let i = 0; i < strCases.length; i++) {
+      const pair = strCases[i]
+      if (pair === undefined) continue
+      const [pgText, expected] = pair
+      assert.equal(decodeTimestamptzText(pgText, 'string'), expected)
+      const bin = encodeTimestamptzBinary(pgText)
+      assert.equal(decodeTimestamptzBinary(bin, 'string'), expected)
+      assert.equal(strReg.decodeColumn(OID_TIMESTAMPTZ, 0, utf8Enc.encode(pgText)), expected)
+      assert.equal(strReg.decodeColumn(OID_TIMESTAMPTZ, 1, bin), expected)
+    }
+    assert.equal(decodeTimestamptzBinary(binExact, 'string'), '2000-01-01T00:00:00.123456Z')
+
+    // timestamptz[] in string mode across text & binary
+    const arrInputs = ['2024-05-01 18:04:56.789123+05:30', null, 'infinity', '-infinity']
+    const arrExpected = ['2024-05-01T12:34:56.789123Z', null, 'infinity', '-infinity']
+    const arrBin = strReg.encodeParam(arrInputs, OID_TIMESTAMPTZ_ARRAY, true)
+    assert.deepEqual(strReg.decodeColumn(OID_TIMESTAMPTZ_ARRAY, 1, arrBin.bytes), arrExpected)
+    const arrTxt = utf8Enc.encode('{"2024-05-01 18:04:56.789123+05:30",NULL,infinity,-infinity}')
+    assert.deepEqual(strReg.decodeColumn(OID_TIMESTAMPTZ_ARRAY, 0, arrTxt), arrExpected)
+
+    // resolveClientConfig validates timestamptzMode
+    assert.equal(resolveClientConfig({ timestamptzMode: 'string' }).timestamptzMode, 'string')
+    assert.throws(
+      () => resolveClientConfig(JSON.parse('{"timestamptzMode":"invalid"}')),
+      (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_INVALID_CONFIG,
+    )
   })
 
   it('inverts PostgreSQL West-positive timezone sign in binary timetz', () => {

@@ -147,17 +147,29 @@ export class PgTransaction {
     this.active = false
   }
 
-  async commit(): Promise<void> {
+  async commit(opts?: QueryOptions): Promise<void> {
     this.assertActive()
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Transaction commit was canceled by AbortSignal', 0)
+    }
     this.active = false
     try {
-      const commitRes = await this.session.query('COMMIT')
+      const commitRes = await this.session.query('COMMIT', [], opts)
       if (commitRes.command !== 'COMMIT') {
         throw pgProtocolError(
           PG_ERR_UNEXPECTED_STATE,
           `Transaction was rolled back by server on COMMIT (command='${commitRes.command}')`,
         )
       }
+    } catch (err) {
+      if (this.session.txStatus !== 'I') {
+        try {
+          await this.session.query('ROLLBACK')
+        } catch {
+          // Best-effort rollback if COMMIT failed/canceled while still in transaction
+        }
+      }
+      throw err
     } finally {
       if (this.onFinish !== undefined) {
         this.onFinish()
@@ -165,13 +177,16 @@ export class PgTransaction {
     }
   }
 
-  async rollback(): Promise<void> {
+  async rollback(opts?: QueryOptions): Promise<void> {
     if (!this.active) {
       return
     }
+    if (opts?.signal !== undefined && opts.signal.aborted) {
+      throw pgTimeoutError(PG_ERR_QUERY_CANCELED, 'Transaction rollback was canceled by AbortSignal', 0)
+    }
     this.active = false
     try {
-      await this.session.query('ROLLBACK')
+      await this.session.query('ROLLBACK', [], opts)
     } finally {
       if (this.onFinish !== undefined) {
         this.onFinish()

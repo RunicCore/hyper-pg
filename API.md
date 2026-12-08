@@ -45,7 +45,7 @@ Exported from `hyper-pg`: `parseConnectionUrl`, `resolveClientConfig`, `resolveP
 | `preparedStatements` | `{ kind: 'lru'; max: number } \| { kind: 'unnamed' }` | `{ kind: 'lru', max: 512 }` | Extended query statement caching mode. |
 | `allowCleartextOverPlaintext` | `boolean` | `false` | Must be `true` to allow `AuthenticationCleartextPassword` on non-TLS TCP. |
 | `int8AsNumber` | `boolean` | `false` | Decode `int8` as JS `number`, throwing `2004` on safe-integer overflow. |
-| `timestamptzMode` | `'date' \| 'micros'` | `'date'` | Decode `timestamptz` as `Date \| 'infinity' \| '-infinity'` or raw `bigint` microseconds. |
+| `timestamptzMode` | `'date' \| 'micros' \| 'string'` | `'date'` | Decode `timestamptz` as `Date \| 'infinity' \| '-infinity'`, raw `bigint` microseconds, or canonical UTC ISO-8601 `string` (`YYYY-MM-DDTHH:MM:SS[.ffffff]Z`). |
 
 ### `PgPoolConfig` (extends `PgClientConfig`)
 
@@ -177,7 +177,7 @@ Each `PgPool` instance owns a single realm-local `TypeRegistry` (configured with
 
 Exported from `hyper-pg`: `PgTransaction`, `runTransaction`, `runTransactionWithRetry`, `buildBeginSql`, `isRetryableTxError`.
 
-`PgTransaction` exposes `query()`, `forEachRow()`, `simple()`, `pipeline()`, `cursor()`, `copyIn()`, `copyOut()`, `savepoint()`, `commit()`, `rollback()`, and idempotent `[Symbol.asyncDispose]()` (rolling back automatically if still active on scope exit, or resolving cleanly if already committed/rolled back).
+`PgTransaction` exposes `query()`, `forEachRow()`, `simple()`, `pipeline()`, `cursor()`, `copyIn()`, `copyOut()`, `savepoint()`, `commit(opts?)`, `rollback(opts?)`, and idempotent `[Symbol.asyncDispose]()` (rolling back automatically if still active on scope exit, or resolving cleanly if already committed/rolled back).
 
 ```ts
 import { PgClient, runTransaction, runTransactionWithRetry } from 'hyper-pg'
@@ -302,7 +302,7 @@ Exported from `hyper-pg`: `TypeRegistry`, `createPgHelpers`, `pgInt2`, `pgInt4`,
 | `float4` / `float8` | `700` / `701` | `1021` / `1022` | `number` (incl. `NaN`, `±Infinity`) |
 | `cidr` / `inet` | `650` / `869` | `651` / `1041` | `string` |
 | `date` / `time` / `timestamp` / `timetz` | `1082` / `1083` / `1114` / `1266` | `1182` / `1183` / `1115` / `1270` | `string` (ISO 8601) |
-| `timestamptz` | `1184` (`OID_TIMESTAMPTZ`) | `1185` (`OID_TIMESTAMPTZ_ARRAY`) | `Date \| 'infinity' \| '-infinity'` (or `bigint` µs with `timestamptzMode: 'micros'`) |
+| `timestamptz` | `1184` (`OID_TIMESTAMPTZ`) | `1185` (`OID_TIMESTAMPTZ_ARRAY`) | `Date \| 'infinity' \| '-infinity'` (`bigint` µs with `'micros'`, canonical UTC ISO-8601 `string` with `'string'`) |
 | `interval` | `1186` (`OID_INTERVAL`) | `1187` (`OID_INTERVAL_ARRAY`) | `PgInterval` (`{ months, days, microseconds: bigint }`) |
 | `numeric` | `1700` (`OID_NUMERIC`) | `1231` (`OID_NUMERIC_ARRAY`) | `string` (incl. `'NaN'`, `'Infinity'`, `'-Infinity'`) |
 | `uuid` | `2950` (`OID_UUID`) | `2951` (`OID_UUID_ARRAY`) | `string` (canonical lowercase) |
@@ -323,7 +323,7 @@ await pool.query(
 
 Exported from `hyper-pg/sql`: `createPgSqlDb`, `PgSqlDatabase`, and types `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`, `SqlQuery` (`Query`), `SqlQueryOptions`, `SqlValue`, `SqlOutput`, `SqlRunResult`.
 
-`createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDatabase` returns a concrete `PgSqlDatabase` implementing `PgSqlDb` (structurally matching `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`, and allowing generic `withConnection<T>`, `pipeline<T>`, and `transaction<T>` calls directly in strict HyperTS). It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date'` (`Date`) (throwing `PgConnectionError (1006)` otherwise), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval`, arrays) to `string`. Passing a `PgPoolConfig` creates an owned `PgPool` (safe directly inside `realmLocal(() => createPgSqlDb(config))`) that closes when `db.close()` or `db[Symbol.asyncDispose]()` is called.
+`createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDatabase` returns a concrete `PgSqlDatabase` implementing `PgSqlDb` (structurally matching `@exprtlabs/hyper-sql`'s `PgDb` interface with zero dependency on `hyper-sql`, and allowing generic `withConnection<T>`, `pipeline<T>`, and `transaction<T>` calls directly in strict HyperTS). It executes queries in `rowMode: 'array'`, requires `int8AsNumber: false` (`bigint`) and `timestamptzMode: 'date' | 'string'` (throwing `PgConnectionError (1006)` on `'micros'` or `int8AsNumber: true`), returns `res.rawRows` directly without copying when all result columns are direct `SqlOutput` scalar OIDs, and normalizes compound PostgreSQL values (`PgInterval` to text interval, arrays to PostgreSQL `{...}` text literals with `'t'`/`'f'` booleans). `PgSqlTx.commit(options?)` and `rollback(options?)` accept optional `SqlQueryOptions` (`{ signal }`). Passing a `PgPoolConfig` creates an owned `PgPool` (safe directly inside `realmLocal(() => createPgSqlDb(config))`) that closes when `db.close()` or `db[Symbol.asyncDispose]()` is called.
 
 ```ts
 import { PgPool } from 'hyper-pg'
@@ -377,6 +377,8 @@ const [users, updated] = await db.pipeline(async (pipe) => {
 
 Exported from `hyper-pg` and `hyper-pg/sql`: `createPgSqlDriver`, `createHyperSqlCompatClient`, and types `PgSqlDriver`, `PgSqlExecResult`, `HyperSqlCompatClient`, `HyperSqlCompatQueryConfig`, `HyperSqlCompatQueryResult`.
 
+`createHyperSqlCompatClient(target)` validates `int8AsNumber: false` and `timestamptzMode: 'date' | 'string'` (throwing `PgConnectionError (1006)` otherwise), exposes `binaryMode: true`, accepts `values` (including `ArrayBufferView`), optional `binary`, and optional `signal`, and returns `SqlOutput`-normalized array rows.
+
 ```ts
 import { PgPool, createHyperSqlCompatClient, createPgSqlDriver } from 'hyper-pg'
 
@@ -398,7 +400,7 @@ try {
 }
 
 const compat = createHyperSqlCompatClient(pool)
-const compatRes = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array' })
+const compatRes = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array', binary: true })
 ```
 
 ## 10. Optional Subpath: `hyper-pg/realms` *(HyperTS Only — Requires `@hyperts/threads`)*

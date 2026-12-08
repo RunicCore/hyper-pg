@@ -25,7 +25,7 @@ export interface PgInterval {
   readonly microseconds: bigint
 }
 
-export type PgTimestampValue = Date | 'infinity' | '-infinity' | bigint
+export type PgTimestampValue = Date | 'infinity' | '-infinity' | bigint | string
 
 export type PgScalarValue =
   | null
@@ -58,6 +58,10 @@ export type PgParam =
   | readonly PgParam[]
 
 export function isPgParamArray(value: PgParam): value is readonly PgParam[] {
+  return Array.isArray(value)
+}
+
+export function isPgValueArray(value: PgValue): value is readonly PgValue[] {
   return Array.isArray(value)
 }
 

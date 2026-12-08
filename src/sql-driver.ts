@@ -2,7 +2,7 @@
 // Core only: zero imports from @hyperts/{threads,di,schema}; zero module-level heap state.
 
 import { PgClient } from './client/client.ts'
-import type { PgPoolConfig } from './config.ts'
+import type { PgPoolConfig, TimestamptzMode } from './config.ts'
 import type {
   PipelineItem,
   PipelineItemResult,
@@ -54,9 +54,17 @@ import {
   OID_UUID,
   OID_VARCHAR,
 } from './types/oids.ts'
+import { formatTextArray } from './types/array-lexer.ts'
 import type { TypeRegistry } from './types/registry.ts'
-import { encodeIntervalText } from './types/text.ts'
-import { isPgInterval, type PgParam, type PgValue } from './types/values.ts'
+import { encodeByteaText, encodeFloatText, encodeIntervalText } from './types/text.ts'
+import {
+  isPgInterval,
+  isPgParamArray,
+  isPgTypedParam,
+  isPgValueArray,
+  type PgParam,
+  type PgValue,
+} from './types/values.ts'
 import type { PgFieldDescription } from './wire/messages.ts'
 
 export interface PgSqlExecResult {
@@ -88,17 +96,20 @@ export interface PgSqlDriver {
 
 export interface HyperSqlCompatQueryConfig {
   readonly text: string
-  readonly values?: readonly PgParam[] | undefined
+  readonly values?: readonly (PgParam | ArrayBufferView)[] | undefined
   readonly rowMode?: 'array' | undefined
+  readonly binary?: boolean | undefined
+  readonly signal?: AbortSignal | undefined
 }
 
 export interface HyperSqlCompatQueryResult {
-  readonly rows: readonly (readonly PgValue[])[]
+  readonly rows: readonly (readonly SqlOutput[])[]
   readonly rowCount: number | null
   readonly command: string
 }
 
 export interface HyperSqlCompatClient {
+  readonly binaryMode: boolean
   query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult>
 }
 
@@ -186,8 +197,8 @@ export interface PgSqlDb extends AsyncDisposable {
 }
 
 export interface PgSqlTx extends PgSqlDb {
-  commit(): Promise<void>
-  rollback(): Promise<void>
+  commit(options?: SqlQueryOptions): Promise<void>
+  rollback(options?: SqlQueryOptions): Promise<void>
 }
 
 function withArrayRowMode(opts: QueryOptions | undefined): QueryOptions {
@@ -302,41 +313,38 @@ function areRowsDirectSqlOutput(
   return true
 }
 
-function pgValueToJsonCompatible(value: PgValue): unknown {
-  if (
-    value === null ||
-    typeof value === 'boolean' ||
-    typeof value === 'number' ||
-    typeof value === 'string'
-  ) {
-    return value
+function formatSqlArrayElement(item: PgParam): string {
+  if (item === null) {
+    return 'NULL'
   }
-  if (typeof value === 'bigint') {
-    return value.toString()
+  if (typeof item === 'boolean') {
+    return item ? 't' : 'f'
   }
-  if (value instanceof Date) {
-    return value.toISOString()
+  if (typeof item === 'number') {
+    return encodeFloatText(item)
   }
-  if (value instanceof Uint8Array) {
-    const hex: string[] = []
-    for (let i = 0; i < value.length; i++) {
-      const b = value[i] ?? 0
-      hex.push(b.toString(16).padStart(2, '0'))
-    }
-    return `\\x${hex.join('')}`
+  if (typeof item === 'bigint') {
+    return item.toString()
   }
-  if (Array.isArray(value)) {
-    const arr: unknown[] = []
-    for (let i = 0; i < value.length; i++) {
-      const item = value[i]
-      arr.push(item === undefined ? null : pgValueToJsonCompatible(item))
-    }
-    return arr
+  if (typeof item === 'string') {
+    return item
   }
-  if (isPgInterval(value)) {
-    return encodeIntervalText(value)
+  if (item instanceof Date) {
+    return item.toISOString()
   }
-  return null
+  if (item instanceof Uint8Array) {
+    return encodeByteaText(item)
+  }
+  if (isPgInterval(item)) {
+    return encodeIntervalText(item)
+  }
+  if (isPgTypedParam(item)) {
+    return formatSqlArrayElement(item.value)
+  }
+  if (isPgParamArray(item)) {
+    return formatTextArray(item, formatSqlArrayElement)
+  }
+  return assertNever(item)
 }
 
 function normalizeCell(value: PgValue): SqlOutput {
@@ -354,7 +362,10 @@ function normalizeCell(value: PgValue): SqlOutput {
   if (isPgInterval(value)) {
     return encodeIntervalText(value)
   }
-  return JSON.stringify(pgValueToJsonCompatible(value))
+  if (isPgValueArray(value)) {
+    return formatTextArray(value, formatSqlArrayElement)
+  }
+  return assertNever(value)
 }
 
 function normalizeRows(rows: readonly (readonly PgValue[])[]): SqlOutput[][] {
@@ -869,11 +880,18 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
     }
   }
 
-  async commit(): Promise<void> {
+  async commit(options?: SqlQueryOptions): Promise<void> {
     this.assertActive()
+    if (options?.signal !== undefined && options.signal.aborted) {
+      throw pgTimeoutError(
+        PG_ERR_QUERY_CANCELED,
+        'Transaction commit was canceled by AbortSignal',
+        0,
+      )
+    }
     this.state = 'committing'
     try {
-      await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+      await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`, [], sqlOptsToQueryOptions(options))
       this.state = 'closed'
     } catch (err) {
       this.state = 'active'
@@ -881,7 +899,7 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
     }
   }
 
-  async rollback(): Promise<void> {
+  async rollback(options?: SqlQueryOptions): Promise<void> {
     switch (this.state) {
       case 'closed':
         return
@@ -890,11 +908,20 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
           PG_ERR_UNEXPECTED_STATE,
           `Cannot roll back savepoint '${this.spName}' while commit is in progress`,
         )
-      case 'active':
+      case 'active': {
+        if (options?.signal !== undefined && options.signal.aborted) {
+          throw pgTimeoutError(
+            PG_ERR_QUERY_CANCELED,
+            'Transaction rollback was canceled by AbortSignal',
+            0,
+          )
+        }
         this.state = 'closed'
-        await this.tx.query(`ROLLBACK TO SAVEPOINT ${this.spName}`)
-        await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`)
+        const queryOpts = sqlOptsToQueryOptions(options)
+        await this.tx.query(`ROLLBACK TO SAVEPOINT ${this.spName}`, [], queryOpts)
+        await this.tx.query(`RELEASE SAVEPOINT ${this.spName}`, [], queryOpts)
         return
+      }
       default:
         assertNever(this.state)
     }
@@ -919,12 +946,12 @@ class SavepointSqlTx extends TransactionSqlDb implements PgSqlTx {
 }
 
 class TransactionSqlTx extends TransactionSqlDb implements PgSqlTx {
-  commit(): Promise<void> {
-    return this.tx.commit()
+  commit(options?: SqlQueryOptions): Promise<void> {
+    return this.tx.commit(options?.signal !== undefined ? { signal: options.signal } : undefined)
   }
 
-  rollback(): Promise<void> {
-    return this.tx.rollback()
+  rollback(options?: SqlQueryOptions): Promise<void> {
+    return this.tx.rollback(options?.signal !== undefined ? { signal: options.signal } : undefined)
   }
 
   override [Symbol.asyncDispose](): Promise<void> {
@@ -1196,18 +1223,24 @@ export class PgSqlDatabase implements PgSqlDb {
   }
 }
 
-function assertSqlDbConfig(int8AsNumber: boolean, timestamptzMode: string): void {
+function assertSqlDbConfig(int8AsNumber: boolean, timestamptzMode: TimestamptzMode): void {
   if (int8AsNumber) {
     throw pgConnectionError(
       PG_ERR_INVALID_CONFIG,
       'createPgSqlDb requires int8AsNumber: false so PostgreSQL int8 decodes as bigint',
     )
   }
-  if (timestamptzMode !== 'date') {
-    throw pgConnectionError(
-      PG_ERR_INVALID_CONFIG,
-      "createPgSqlDb requires timestamptzMode: 'date' so PostgreSQL timestamptz decodes as Date",
-    )
+  switch (timestamptzMode) {
+    case 'date':
+    case 'string':
+      return
+    case 'micros':
+      throw pgConnectionError(
+        PG_ERR_INVALID_CONFIG,
+        "createPgSqlDb requires timestamptzMode: 'date' or 'string' (not 'micros')",
+      )
+    default:
+      assertNever(timestamptzMode)
   }
 }
 
@@ -1220,9 +1253,13 @@ export function createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDa
     assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
     return new PgSqlDatabase(target, false)
   }
-  assertSqlDbConfig(target.int8AsNumber === true, target.timestamptzMode ?? 'date')
   const pool = new PgPool(target)
-  assertSqlDbConfig(pool.config.int8AsNumber, pool.config.timestamptzMode)
+  try {
+    assertSqlDbConfig(pool.config.int8AsNumber, pool.config.timestamptzMode)
+  } catch (err) {
+    void pool.close()
+    throw err
+  }
   return new PgSqlDatabase(pool, true)
 }
 
@@ -1423,7 +1460,30 @@ class PoolSqlDriver implements PgSqlDriver {
   }
 }
 
+function toCompatPgParams(
+  values: readonly (PgParam | ArrayBufferView)[] | undefined,
+): readonly PgParam[] | undefined {
+  if (values === undefined || values.length === 0) {
+    return undefined
+  }
+  const out: PgParam[] = []
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]
+    if (v === undefined || v === null) {
+      out.push(null)
+    } else if (ArrayBuffer.isView(v)) {
+      out.push(
+        v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
+      )
+    } else {
+      out.push(v)
+    }
+  }
+  return out
+}
+
 class HyperSqlCompatAdapter implements HyperSqlCompatClient {
+  readonly binaryMode = true
   private readonly target: PgPool | PgClient
 
   constructor(target: PgPool | PgClient) {
@@ -1431,12 +1491,26 @@ class HyperSqlCompatAdapter implements HyperSqlCompatClient {
   }
 
   async query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult> {
-    const res =
-      this.target instanceof PgPool
-        ? await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
-        : await this.target.query(cfg.text, cfg.values, { rowMode: 'array' })
+    const params = toCompatPgParams(cfg.values)
+    const queryOpts: QueryOptions =
+      cfg.signal !== undefined ? { rowMode: 'array', signal: cfg.signal } : { rowMode: 'array' }
+    if (this.target instanceof PgPool) {
+      const acquireOpts = cfg.signal !== undefined ? { signal: cfg.signal } : undefined
+      const borrowed = await this.target.acquire(acquireOpts)
+      try {
+        const res = await borrowed.client.query(cfg.text, params, queryOpts)
+        return {
+          rows: extractSqlRows(res, borrowed.client.registry),
+          rowCount: res.rowCount,
+          command: res.command,
+        }
+      } finally {
+        borrowed.release()
+      }
+    }
+    const res = await this.target.query(cfg.text, params, queryOpts)
     return {
-      rows: res.rawRows,
+      rows: extractSqlRows(res, this.target.registry),
       rowCount: res.rowCount,
       command: res.command,
     }
@@ -1451,5 +1525,6 @@ export function createPgSqlDriver(target: PgPool | PgClient): PgSqlDriver {
 }
 
 export function createHyperSqlCompatClient(target: PgPool | PgClient): HyperSqlCompatClient {
+  assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
   return new HyperSqlCompatAdapter(target)
 }
