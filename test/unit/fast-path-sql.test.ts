@@ -16,7 +16,6 @@ import {
 } from '../../src/errors.ts'
 import { PgPool } from '../../src/pool/pool.ts'
 import {
-  createHyperSqlCompatClient,
   createPgSqlDb,
   type SqlOutput,
   type SqlQuery,
@@ -1218,7 +1217,7 @@ describe('forEachRow synchronous streaming', () => {
 })
 
 // ---------------------------------------------------------------------------
-// 4. hyper-sql compatibility: timestamptzMode 'string', PG array literals, tx signal, compat client
+// 4. hyper-sql compatibility: timestamptzMode 'string', PG array literals, tx signal
 // ---------------------------------------------------------------------------
 
 describe('hyper-sql compatibility fixes', () => {
@@ -1326,71 +1325,4 @@ describe('hyper-sql compatibility fixes', () => {
     }
   })
 
-  it('createHyperSqlCompatClient exposes binaryMode, validates config, forwards signal/ArrayBufferView, and normalizes compound rows', async () => {
-    const srv = await startMockSqlServer()
-    const poolBad = new PgPool({
-      host: '127.0.0.1',
-      port: srv.port,
-      ssl: { mode: 'disable' },
-      timestamptzMode: 'micros',
-    })
-    const pool = new PgPool({
-      host: '127.0.0.1',
-      port: srv.port,
-      ssl: { mode: 'disable' },
-      timestamptzMode: 'string',
-      preparedStatements: { kind: 'unnamed' },
-    })
-    const client = await PgClient.connect({
-      host: '127.0.0.1',
-      port: srv.port,
-      ssl: { mode: 'disable' },
-      timestamptzMode: 'string',
-      preparedStatements: { kind: 'unnamed' },
-    })
-
-    try {
-      assert.throws(
-        () => createHyperSqlCompatClient(poolBad),
-        (err: unknown) => err instanceof PgConnectionError && err.code === PG_ERR_INVALID_CONFIG,
-      )
-
-      const poolCompat = createHyperSqlCompatClient(pool)
-      assert.equal(poolCompat.binaryMode, true)
-
-      const abortedAc = new AbortController()
-      abortedAc.abort()
-      await assert.rejects(
-        () =>
-          poolCompat.query({
-            text: 'SELECT 1',
-            values: [new Int32Array([1, 2])],
-            binary: true,
-            signal: abortedAc.signal,
-          }),
-        (err: unknown) => err instanceof PgTimeoutError && err.code === PG_ERR_QUERY_CANCELED,
-      )
-
-      const poolCompound = await poolCompat.query({
-        text: 'SELECT_COMPOUND',
-        values: [new Int32Array([1, 2])],
-        binary: true,
-      })
-      assert.deepEqual(poolCompound.rows, [['1 mons 2 days 00:00:03', '{10,20,30}']])
-
-      const clientCompat = createHyperSqlCompatClient(client)
-      assert.equal(clientCompat.binaryMode, true)
-      const clientCompound = await clientCompat.query({
-        text: 'SELECT_COMPOUND',
-        values: [],
-        rowMode: 'array',
-      })
-      assert.deepEqual(clientCompound.rows, [['1 mons 2 days 00:00:03', '{10,20,30}']])
-    } finally {
-      await client.close()
-      await pool.close()
-      await poolBad.close()
-      await srv.close()
-    }
-  })
 })

@@ -375,12 +375,10 @@ const [users, updated] = await db.pipeline(async (pipe) => {
 
 ### Native SQL Driver Seam (`PgSqlDriver`)
 
-Exported from `hyper-pg` and `hyper-pg/sql`: `createPgSqlDriver`, `createHyperSqlCompatClient`, and types `PgSqlDriver`, `PgSqlExecResult`, `HyperSqlCompatClient`, `HyperSqlCompatQueryConfig`, `HyperSqlCompatQueryResult`.
-
-`createHyperSqlCompatClient(target)` validates `int8AsNumber: false` and `timestamptzMode: 'date' | 'string'` (throwing `PgConnectionError (1006)` otherwise), exposes `binaryMode: true`, accepts `values` (including `ArrayBufferView`), optional `binary`, and optional `signal`, and returns `SqlOutput`-normalized array rows.
+Exported from `hyper-pg` and `hyper-pg/sql`: `createPgSqlDriver`, and types `PgSqlDriver`, `PgSqlExecResult`. For `@exprtlabs/hyper-sql` integration, use `createPgSqlDb` from `hyper-pg/sql` (see above).
 
 ```ts
-import { PgPool, createHyperSqlCompatClient, createPgSqlDriver } from 'hyper-pg'
+import { PgPool, createPgSqlDriver } from 'hyper-pg'
 
 const pool = new PgPool({ url: 'postgres://postgres@127.0.0.1:5432/app' })
 const driver = createPgSqlDriver(pool)
@@ -398,9 +396,6 @@ try {
 } finally {
   await stmt.close()
 }
-
-const compat = createHyperSqlCompatClient(pool)
-const compatRes = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array', binary: true })
 ```
 
 ## 10. Optional Subpath: `hyper-pg/realms` *(HyperTS Only — Requires `@hyperts/threads`)*

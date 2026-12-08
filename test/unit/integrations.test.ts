@@ -33,17 +33,14 @@ import {
   type PgBytes,
   type PgQueryable,
 } from '../../src/schema.ts'
-import {
-  createHyperSqlCompatClient,
-  createPgSqlDriver,
-} from '../../src/sql-driver.ts'
+import { createPgSqlDriver } from '../../src/sql-driver.ts'
 import { OID_INT4, OID_TEXT } from '../../src/types/oids.ts'
 import type { PgInterval, PgParam } from '../../src/types/values.ts'
 import { concatChunks } from '../../src/wire/encoder.ts'
 import type { PgFieldDescription, PgFormatCode, PgTxStatus } from '../../src/wire/messages.ts'
 
 // ---------------------------------------------------------------------------
-// Minimal Mock PG v3.0 server for PgSqlDriver & HyperSqlCompatClient tests
+// Minimal Mock PG v3.0 server for PgSqlDriver tests
 // ---------------------------------------------------------------------------
 
 function writeI16(buf: Uint8Array, off: number, val: number): void {
@@ -716,11 +713,11 @@ describe('hyper-pg/schema (PgBytesSerde, pgRowToWireObject, typedQuery/One/Maybe
 })
 
 // ---------------------------------------------------------------------------
-// 4. PgSqlDriver & HyperSqlCompatClient tests
+// 4. PgSqlDriver tests
 // ---------------------------------------------------------------------------
 
-describe('PgSqlDriver & createHyperSqlCompatClient', () => {
-  it('supports queryRows, exec, transaction (with nested savepoint), prepare, and compat client over PgPool and PgClient', async () => {
+describe('PgSqlDriver', () => {
+  it('supports queryRows, exec, transaction (with nested savepoint), and prepare over PgPool and PgClient', async () => {
     const srv = await startMockDriverServer()
     const pool = new PgPool({
       host: '127.0.0.1',
@@ -768,15 +765,6 @@ describe('PgSqlDriver & createHyperSqlCompatClient', () => {
       }
       assert.equal(pool.stats.active, 0)
 
-      const compat = createHyperSqlCompatClient(pool)
-      const compatRes = await compat.query({
-        text: 'SELECT 1',
-        values: [],
-        rowMode: 'array',
-      })
-      assert.deepEqual(compatRes.rows, [[42, 'hello']])
-      assert.equal(compatRes.command, 'SELECT')
-      assert.equal(compatRes.rowCount, 1)
 
       // Also verify direct PgClient adapter
       const client = await PgClient.connect({

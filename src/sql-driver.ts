@@ -94,25 +94,6 @@ export interface PgSqlDriver {
   ): Promise<PreparedStatement>
 }
 
-export interface HyperSqlCompatQueryConfig {
-  readonly text: string
-  readonly values?: readonly (PgParam | ArrayBufferView)[] | undefined
-  readonly rowMode?: 'array' | undefined
-  readonly binary?: boolean | undefined
-  readonly signal?: AbortSignal | undefined
-}
-
-export interface HyperSqlCompatQueryResult {
-  readonly rows: readonly (readonly SqlOutput[])[]
-  readonly rowCount: number | null
-  readonly command: string
-}
-
-export interface HyperSqlCompatClient {
-  readonly binaryMode: boolean
-  query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult>
-}
-
 // ---------------------------------------------------------------------------
 // Official strict-mode hyper-pg/sql adapter (structurally compatible with hyper-sql PgDb)
 // ---------------------------------------------------------------------------
@@ -1264,7 +1245,7 @@ export function createPgSqlDb(target: PgPool | PgClient | PgPoolConfig): PgSqlDa
 }
 
 // ---------------------------------------------------------------------------
-// Legacy PgSqlDriver & HyperSqlCompatClient adapters
+// Legacy PgSqlDriver adapter
 // ---------------------------------------------------------------------------
 
 class PooledPreparedStatement implements PreparedStatement {
@@ -1460,71 +1441,9 @@ class PoolSqlDriver implements PgSqlDriver {
   }
 }
 
-function toCompatPgParams(
-  values: readonly (PgParam | ArrayBufferView)[] | undefined,
-): readonly PgParam[] | undefined {
-  if (values === undefined || values.length === 0) {
-    return undefined
-  }
-  const out: PgParam[] = []
-  for (let i = 0; i < values.length; i++) {
-    const v = values[i]
-    if (v === undefined || v === null) {
-      out.push(null)
-    } else if (ArrayBuffer.isView(v)) {
-      out.push(
-        v instanceof Uint8Array ? v : new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
-      )
-    } else {
-      out.push(v)
-    }
-  }
-  return out
-}
-
-class HyperSqlCompatAdapter implements HyperSqlCompatClient {
-  readonly binaryMode = true
-  private readonly target: PgPool | PgClient
-
-  constructor(target: PgPool | PgClient) {
-    this.target = target
-  }
-
-  async query(cfg: HyperSqlCompatQueryConfig): Promise<HyperSqlCompatQueryResult> {
-    const params = toCompatPgParams(cfg.values)
-    const queryOpts: QueryOptions =
-      cfg.signal !== undefined ? { rowMode: 'array', signal: cfg.signal } : { rowMode: 'array' }
-    if (this.target instanceof PgPool) {
-      const acquireOpts = cfg.signal !== undefined ? { signal: cfg.signal } : undefined
-      const borrowed = await this.target.acquire(acquireOpts)
-      try {
-        const res = await borrowed.client.query(cfg.text, params, queryOpts)
-        return {
-          rows: extractSqlRows(res, borrowed.client.registry),
-          rowCount: res.rowCount,
-          command: res.command,
-        }
-      } finally {
-        borrowed.release()
-      }
-    }
-    const res = await this.target.query(cfg.text, params, queryOpts)
-    return {
-      rows: extractSqlRows(res, this.target.registry),
-      rowCount: res.rowCount,
-      command: res.command,
-    }
-  }
-}
-
 export function createPgSqlDriver(target: PgPool | PgClient): PgSqlDriver {
   if (target instanceof PgPool) {
     return new PoolSqlDriver(target)
   }
   return new ClientSqlDriver(target)
-}
-
-export function createHyperSqlCompatClient(target: PgPool | PgClient): HyperSqlCompatClient {
-  assertSqlDbConfig(target.config.int8AsNumber, target.config.timestamptzMode)
-  return new HyperSqlCompatAdapter(target)
 }

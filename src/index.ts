@@ -213,11 +213,8 @@ export type {
   PgTxStatus,
 } from './wire/messages.ts'
 
-export { createPgSqlDriver, createHyperSqlCompatClient } from './sql-driver.ts'
+export { createPgSqlDriver } from './sql-driver.ts'
 export type {
-  HyperSqlCompatClient,
-  HyperSqlCompatQueryConfig,
-  HyperSqlCompatQueryResult,
   PgSqlDriver,
   PgSqlExecResult,
 } from './sql-driver.ts'
