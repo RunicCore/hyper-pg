@@ -12,7 +12,7 @@ Full-featured PostgreSQL wire protocol v3.0 client written in strict TypeScript 
 - **Transactions & cancellation:** Scoped `PgTransaction` with post-settle handle invalidation, nested `savepoint()`, `transactionWithRetry()` for SQLSTATE `40001`/`40P01`, and out-of-band `CancelRequest` via `AbortSignal` and `queryTimeoutMs`.
 - **Streaming & pub/sub:** Named portal `PgCursor`, backpressure-aware `copyIn()` / `copyOut()`, and dedicated reconnecting `PgListener` (`LISTEN`/`NOTIFY`).
 - **Pooling & HA:** Single-realm `PgPool` with unref'd idle shrinking, jittered `maxLifetimeMs` replenishment, release hygiene (`ROLLBACK`, `RESET ALL`, `DISCARD ALL`), PgBouncer transaction-pooling mode, and all 6 libpq `targetSessionAttrs` multi-host HA modes.
-- **Official SQL adapter & optional HyperTS subpaths:** Standalone `hyper-pg/sql` (`createPgSqlDb` / `PgSqlDatabase`), core `createPgSqlDriver()`, plus optional `hyper-pg/realms`, `hyper-pg/di`, and `hyper-pg/schema`.
+- **Official SQL adapter & optional HyperTS subpaths:** Standalone `hyper-pg/sql` (`createPgSqlDb` / `PgSqlDatabase`), plus optional `hyper-pg/realms`, `hyper-pg/di`, and `hyper-pg/schema`.
 
 ## Runtime Compatibility (Node.js vs HyperTS)
 
@@ -20,7 +20,7 @@ Core `hyper-pg` has **zero runtime dependencies** and builds and runs in plain N
 
 | Entrypoint / Feature | Plain Node.js (no `@hyperts/*`) | HyperTS Native | Notes |
 | --- | --- | --- | --- |
-| `hyper-pg` (`PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `copyIn`/`copyOut`, `PgListener`, `TypeRegistry`, `createPgSqlDriver`, 6-mode HA, TLS/ALPN/SCRAM, PgBouncer) | **Yes** | **Yes** | Uses built-in `node:*` modules in Node (`dist/index.js`) and `@hyperts/sys/*` under `"native"` builds. |
+| `hyper-pg` (`PgClient`, `PgPool`, `PgTransaction`, `PgCursor`, `copyIn`/`copyOut`, `PgListener`, `TypeRegistry`, 6-mode HA, TLS/ALPN/SCRAM, PgBouncer) | **Yes** | **Yes** | Uses built-in `node:*` modules in Node (`dist/index.js`) and `@hyperts/sys/*` under `"native"` builds. |
 | `hyper-pg/sql` (`createPgSqlDb`, `PgSqlDatabase`, `PgSqlDb`, `PgSqlTx`, `PgSqlPipeline`) | **Yes** | **Yes** | Zero `@hyperts/*` dependencies; works identically in Node.js 24+ and HyperTS native. |
 | `hyper-pg/realms` (`PgRealmHandle`) | **HyperTS only** | **Yes** | Requires `@hyperts/threads` (`realmLocal`, `freeze`/`build`, `serve`). Designed for HyperTS multi-threaded worker realms. |
 | `hyper-pg/di` (`PgModule`, `PG_POOL`, `ManagedPgLifecycle`) | Requires `@hyperts/di` | **Yes** | Optional peer dependency `@hyperts/di`. |
@@ -352,16 +352,6 @@ const user = await db.one(qUser, [1n])
 await db.forEachRow(qUser, [1n], (row) => {
   console.log(row[0], row[1])
 })
-```
-
-### `@exprtlabs/hyper-sql` Driver Seam (`PgSqlDriver`) *(Works in both Node.js and HyperTS)*
-
-```ts
-import { createPgSqlDriver } from 'hyper-pg'
-
-const driver = createPgSqlDriver(pool)
-const rows = await driver.queryRows('SELECT id, name FROM users WHERE active = $1', [true])
-const exec = await driver.exec('UPDATE users SET active = false WHERE id = $1', [99])
 ```
 
 ## Benchmarks

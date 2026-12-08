@@ -12,7 +12,7 @@ Complete public API reference for `hyper-pg` core (`hyper-pg`), the official SQL
 6. [COPY Streams (`copyIn`, `copyOut`)](#6-copy-streams-copyin-copyout)
 7. [Dedicated LISTEN / NOTIFY (`PgListener`)](#7-dedicated-listen--notify-pglistener)
 8. [Type System, OIDs & Typed Parameters](#8-type-system-oids--typed-parameters)
-9. [Official SQL Adapter (`hyper-pg/sql`) & Driver Seam](#9-official-sql-adapter-hyper-pgsql--driver-seam)
+9. [Official SQL Adapter (`hyper-pg/sql`)](#9-official-sql-adapter-hyper-pgsql)
 10. [Optional Subpath: `hyper-pg/realms`](#10-optional-subpath-hyper-pgrealms)
 11. [Optional Subpath: `hyper-pg/di`](#11-optional-subpath-hyper-pgdi)
 12. [Optional Subpath: `hyper-pg/schema`](#12-optional-subpath-hyper-pgschema)
@@ -317,7 +317,7 @@ await pool.query(
 )
 ```
 
-## 9. Official SQL Adapter (`hyper-pg/sql`) & Driver Seam
+## 9. Official SQL Adapter (`hyper-pg/sql`)
 
 ### Official Strict-Mode Adapter (`hyper-pg/sql`)
 
@@ -371,31 +371,6 @@ const [users, updated] = await db.pipeline(async (pipe) => {
   const p2 = pipe.run(qUpdate, [1n])
   return Promise.all([p1, p2])
 })
-```
-
-### Native SQL Driver Seam (`PgSqlDriver`)
-
-Exported from `hyper-pg` and `hyper-pg/sql`: `createPgSqlDriver`, and types `PgSqlDriver`, `PgSqlExecResult`. For `@exprtlabs/hyper-sql` integration, use `createPgSqlDb` from `hyper-pg/sql` (see above).
-
-```ts
-import { PgPool, createPgSqlDriver } from 'hyper-pg'
-
-const pool = new PgPool({ url: 'postgres://postgres@127.0.0.1:5432/app' })
-const driver = createPgSqlDriver(pool)
-
-const rows = await driver.queryRows('SELECT id, email FROM users WHERE id = $1', [1])
-const updated = await driver.exec('UPDATE users SET active = true WHERE id = $1', [1])
-await driver.transaction(async (tx) => {
-  await tx.exec('INSERT INTO audit(msg) VALUES ($1)', ['activated'])
-})
-
-const stmt = await driver.prepare('SELECT id FROM users WHERE email = $1')
-try {
-  const res = await stmt.execute(['alice@example.com'])
-  console.log(res.rawRows)
-} finally {
-  await stmt.close()
-}
 ```
 
 ## 10. Optional Subpath: `hyper-pg/realms` *(HyperTS Only — Requires `@hyperts/threads`)*

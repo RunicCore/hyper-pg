@@ -212,10 +212,3 @@ export type {
   PgFormatCode,
   PgTxStatus,
 } from './wire/messages.ts'
-
-export { createPgSqlDriver } from './sql-driver.ts'
-export type {
-  PgSqlDriver,
-  PgSqlExecResult,
-} from './sql-driver.ts'
-

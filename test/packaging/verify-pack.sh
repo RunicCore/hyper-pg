@@ -79,7 +79,6 @@ import * as sql from "hyper-pg/sql"
 if (typeof core.PgClient !== "function") throw new Error("Missing PgClient")
 if (typeof core.PgPool !== "function") throw new Error("Missing PgPool")
 if (typeof core.TypeRegistry !== "function") throw new Error("Missing TypeRegistry")
-if (typeof core.createPgSqlDriver !== "function") throw new Error("Missing createPgSqlDriver")
 if (typeof sql.createPgSqlDb !== "function") throw new Error("Missing createPgSqlDb")
 if (typeof sql.PgSqlDatabase !== "function") throw new Error("Missing PgSqlDatabase")
 console.log("ESM runtime import check passed (zero @hyperts/* installed)")
