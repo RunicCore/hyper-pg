@@ -370,15 +370,15 @@ const res = await compat.query({ text: 'SELECT 1', values: [], rowMode: 'array' 
 
 ## Benchmarks
 
-Measured head-to-head against `node-postgres` (`pg` `8.23.1`) on the same live Docker PostgreSQL 17 container (`sslmode=disable`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`, 3-round medians at load `{2.14, 2.83, 2.91}`):
+Measured head-to-head against `node-postgres` (`pg` `8.23.1`) on the same live Docker PostgreSQL 17 container (`sslmode=disable`, Apple Silicon macOS, Node.js `v24.21.0`, HyperTS `--release`, 3-round medians at load `{3.25, 2.73, 2.30}`):
 
 | Workload | `pg` `8.23.1` (Node 24) | `hyper-pg` (Node 24) | `hyper-pg` (HyperTS Native `--release`) |
 | --- | ---: | ---: | ---: |
-| **1. Sequential prepared (5,000 queries)** | 836 ms *(5,981 ops/s)* | 859 ms *(5,821 ops/s)* | **838 ms** *(5,967 ops/s; min 829 ms)* |
-| **2. Pipelined / Batch 50×100 (5,000 queries)** | 850 ms *(5,882 ops/s)* | 27 ms *(185,185 ops/s, **31x** vs `pg`)* | **22 ms** *(227,273 ops/s, **39x** vs `pg`)* |
-| **3. Decode wide rows (10,000 × 7 cols, `rowMode: 'array'`)** | 12 ms *(833k rows/s)* | **12 ms** *(833k rows/s)* | 14 ms *(714k rows/s; min 13 ms)* |
-| **Total wall time** (`/usr/bin/time -p`) | 1.74 s | 1.01 s | **0.88 s** *(**2.0x** faster than `pg`)* |
-| **Total client CPU (user + sys)** | 0.25 s + 0.15 s = **0.40 s** | 0.37 s + 0.09 s = **0.46 s** | **0.07 s + 0.07 s = 0.14 s** *(**3.3x** less CPU than Node, **2.9x** less than `pg`)* |
+| **1. Sequential prepared (5,000 queries)** | 814 ms *(6,143 ops/s)* | 794 ms *(6,297 ops/s, **1.03x**)* | **778 ms** *(6,427 ops/s, **1.05x**)* |
+| **2. Pipelined / Batch 50×100 (5,000 queries)** | 783 ms *(6,386 ops/s)* | 27 ms *(185,185 ops/s, **29x** vs `pg`)* | **20 ms** *(250,000 ops/s, **39x** vs `pg`)* |
+| **3. Decode wide rows (10,000 × 7 cols, `rowMode: 'array'`)** | 13 ms *(769k rows/s)* | **11 ms** *(909k rows/s, **1.18x**)* | 17 ms *(588k rows/s)* |
+| **Total wall time** (`/usr/bin/time -p`, median) | 1.66 s | 0.96 s *(**1.73x**)* | **0.82 s** *(**2.02x** faster than `pg`)* |
+| **Total client CPU (user + sys, median)** | 0.23 s + 0.11 s = **0.34 s** | 0.35 s + 0.07 s = **0.42 s** | **0.05 s + 0.05 s = 0.10 s** *(**4.6x** less user CPU, **3.4x** less total CPU than `pg`)* |
 
 Notes:
 - **Sequential 5k** is ~85% Docker loopback TCP RTT + PostgreSQL server latency.
